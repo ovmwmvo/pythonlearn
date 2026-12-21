@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}首页{% endblock title %}
+{% block content %}
+<div class="container">
+    {% for article in articles %}
+    <div class="card">
+        <h4>{{ article.title }}</h4>
+        <p>{{ article.body|slice:'100' }}...</p>
+        <span>Time:{{ article.created|date:"Y /m /d" }}</span>
+        {% if article.category %}
+            <a href="{% url 'article:searchtag' article.category %}">{{ article.category }}</a>
+        {% endif %}
+        <a href="{% url 'article:article_detail' article.id %}">阅读本文</a>
+    </div>
+    {% endfor %}
+</div>
+{% endblock content %}

@@ -1,0 +1,8 @@
+<nav>
+  <a href="{% url 'article:article_list' %}">文章</a>
+  {% if user.is_authenticated %}
+    <span>你好，{{ user.username }}</span>
+  {% else %}
+    <span>请登录</span>
+  {% endif %}
+</nav>
