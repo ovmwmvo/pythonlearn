@@ -82,6 +82,29 @@ cd D:/file_py/python/practice/day16_blog
 对照 Java：这相当于在 Bean Validation 里写了个 `@AssertTrue` 方法但字段名写错，
 校验器永远不会调用它——Python 动态语言下这类错更隐蔽，编译期毫无提示。
 
+## 第 11 课加餐 2：修复 article/views.py 三处 bug
+
+对应第 9 课的挑错题，先在副本里复现再修复：
+
+```bash
+../../.venv/Scripts/python.exe verify_views_bugs.py      # 复现版：2 处 bug 命中
+../../.venv/Scripts/python.exe verify_views_fixed.py     # 修复版：3 用例全 PASS
+```
+
+| # | 原问题 | 修法 |
+|---|---|---|
+| 1 | `article_detail` 第 32 行 `filter(aid=id)` 被第 40 行 `.all()` 覆盖 | 删掉覆盖行，view 层只查本篇评论；SQL 从 2 条降到 1 条 |
+| 2 | `remark()` 构造了 `ctx` 却漏传，模板拿不到 `form`/`ties`；且把表单字段赋给只有 `name/text/aid` 的真 `Remark`，全是无效赋值 | 补传 `ctx`；改用 `message.models.Message` 存留言，同步改 `message.html` 显示字段 |
+| 3 | 导入区 4 处重复/通配符导入、`print(request.POST)` 调试残留、`forms.py` 里定义了错地方的假 `Remark` Model（还被 `admin.py` 误注册） | 全部显式具名导入；删调试语句；删假 Model 与错误 admin 注册 |
+
+**一个要如实说明的点**：bug 1 在页面表现上其实被模板的
+`{% if i.aid == article.id %}` 二次过滤兜住了，用户看不到串台评论；但 view 层
+查询了全表数据再让模板丢弃，是典型的分层失守——数据过滤该在数据层做。
+修复后传给模板的评论从 2 条降为 1 条，SQL 从 2 条降为 1 条。
+
+对照 Java：相当于 Service 层 `findAll()` 查全表，再让 JSP/Thymeleaf 用 `if` 过滤——
+结果虽对，但查了大量无用数据，且逻辑散落在两层，哪天模板改了就漏。
+
 ## 与原项目的关系
 
 - 原 `Day16/Open-ITBlog` 零改动，`git status` 里没有它的 diff。

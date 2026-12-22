@@ -9,7 +9,6 @@
 
 from django import forms
 from .models import ArticlePost
-from django.db import models
 
 class ArticlePostForm(forms.ModelForm):
     class Meta:
@@ -30,15 +29,6 @@ class RemarkForm(forms.Form):
     message=forms.CharField(label='content for mark',widget=forms.Textarea)
     cc_myself=forms.BooleanField(required=False,label='watch this tie')
 
-class Remark(models.Model):
-    subject = models.CharField(max_length=100)
-    mail = models.EmailField()
-    topic = models.CharField(max_length=100)
-    message = models.CharField(max_length=300)
-    cc_myself = models.BooleanField()
-
-    def __str__(self):
-        return self.subject
-
-    class Meta:
-        ordering=['subject']
+# 原代码在这里还定义了一个 class Remark(models.Model)，但 Model 必须定义在
+# models.py 里才会被 makemigrations 登记建表；放在 forms.py 里是死代码，
+# 且与 remark.models.Remark 同名不同结构，极易混淆。已删除。

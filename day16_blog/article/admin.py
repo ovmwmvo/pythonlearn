@@ -1,12 +1,9 @@
 from django.contrib import admin
 
-# Register your models here.
 from .models import ArticlePost
-from .forms import Remark
 
 admin.site.register(ArticlePost)
 
-class RemarkAdmin(admin.ModelAdmin):
-    list_display = ('subject','mail','topic','message')
-
-admin.site.register(Remark,RemarkAdmin)
+# 原代码在这里从 .forms 导入了一个 Remark Model 并注册到 admin，
+# 但那是定义在 forms.py 里的死代码（不会建表），list_display 的字段也都不存在。
+# 真正的评论 Model 在 remark.models.Remark，由 remark app 自行注册。

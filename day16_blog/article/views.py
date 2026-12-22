@@ -1,18 +1,16 @@
-from django.shortcuts import render
-from django.http import HttpResponse
-from django.http import HttpResponseRedirect
-from django.http import *
-# Create your views here.
-from .models import *
-from django.shortcuts import render,redirect
-from django.http import HttpResponse
-from .forms import *
-from django.contrib.auth.models import User
-from django.contrib.auth.decorators import login_required
-from django.contrib.auth import authenticate
-from django.views.generic.edit import FormView
-from remark.models import Remark,ArticleReply
 import markdown
+from django.contrib.auth.decorators import login_required
+from django.contrib.auth.models import User
+from django.http import HttpResponse
+from django.shortcuts import redirect, render
+
+from .forms import ArticlePostForm, RemarkForm
+from .models import ArticlePost
+from message.models import Message
+from remark.models import ArticleReply, Remark
+
+
+# Create your views here.
 
 def article_list(request):
     if request.user.is_authenticated:
@@ -29,7 +27,7 @@ def article_list(request):
 #login_required(login_url='/userprofile/login/')
 def article_detail(request,id):
     article = ArticlePost.objects.get(id = id)
-    remark = Remark.objects.filter(aid=id)
+    remark = Remark.objects.filter(aid=id)   # 只取本篇评论
     article.body = markdown.markdown(article.body,
                                      extensions = [
                                          'markdown.extensions.extra',
@@ -37,8 +35,9 @@ def article_detail(request,id):
                                          'markdown.extensions.toc',
                                      ])
 
-    remark = Remark.objects.all()
-    articleReply = ArticleReply.objects.all()
+    # 删掉原来的 remark = Remark.objects.all()：它覆盖了上面的过滤，
+    # 让 view 层把全站评论都传给模板，全靠模板 {% if i.aid == article.id %} 兜底。
+    articleReply = ArticleReply.objects.all()  # 模板里按 modelsid==评论id 嵌套匹配，无需在此过滤
     context = {
         'article': article,
         'remark': remark,
@@ -53,7 +52,6 @@ def article_create(request):
     if request.method == "POST":
         article_post_form = ArticlePostForm(data=request.POST)
         if article_post_form.is_valid():
-            print(request.POST)
             new_article = article_post_form.save(commit=False)
             user_id = request.user.id
             new_article.author = User.objects.get(id=user_id)
@@ -96,22 +94,23 @@ def remark(request):
     if request.method == "POST":
         form = RemarkForm(request.POST)
         if form.is_valid():
-            myremark = Remark()
-            myremark.subject = form.cleaned_data['subject']
-            myremark.mail = form.cleaned_data['mail']
-            myremark.topic = form.cleaned_data['topic']
-            myremark.message = form.cleaned_data['message']
-            myremark.cc_myself = form.cleaned_data['cc_myself']
-            myremark.save()
+            # 原代码把 subject/mail/topic/message/cc_myself 赋给 remark.models.Remark，
+            # 但那个 Model 只有 name/text/aid —— 这些赋值全部无效，save() 只会写入空记录。
+            # 留言板真正的 Model 是 message.models.Message，改用并记录到 text。
+            Message.objects.create(
+                name=form.cleaned_data['subject'],
+                email=form.cleaned_data['mail'],
+                text='[{}] {}'.format(form.cleaned_data['topic'], form.cleaned_data['message']),
+            )
     else:
         form = RemarkForm()
 
     ctx = {
-        'form':form,
-        'ties':Remark.objects.all()
+        'form': form,
+        'ties': Message.objects.all(),
     }
 
-    return render(request,'article/message.html',)
+    return render(request, 'article/message.html', ctx)
 
 def article_own(request):
     articles = ArticlePost.objects.filter(author_id=request.user.id)
