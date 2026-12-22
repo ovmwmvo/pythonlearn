@@ -55,6 +55,33 @@ cd D:/file_py/python/practice/day16_blog
 
 也用 `runserver` + `curl` 验证了真实 HTTP 请求，四个页面均返回 200。
 
+## 第 11 课加餐：修复注册校验 bug
+
+原 `userprofile/forms.py` 有两处问题（`article/views.py` 那三处仍留作挑错素材）：
+
+- 第 22、23 行把 `password = forms.CharField()` **重复定义了两次**，第二次覆盖第一次
+- 模板里有 `password2` 输入框，但表单类**没有声明该字段** → Django 直接忽略它；
+  于是 `clean_password2()` 永远不触发，**确认密码形同虚设**
+
+先在副本里复现危害，再修复并验证，两个脚本可对照运行：
+
+```bash
+../../.venv/Scripts/python.exe verify_register_bug.py      # 修复前：不一致密码照样 302 注册成功
+../../.venv/Scripts/python.exe verify_register_fixed.py    # 修复后：3 个用例全 PASS
+```
+
+修复内容：显式声明 `password2 = forms.CharField(widget=forms.PasswordInput)`，
+`clean_password2(self)` 改正参数名并真正校验两次输入。验证结果：
+
+```
+[PASS] 不一致密码被拒绝，且不创建用户（HTTP 200）
+[PASS] 一致密码注册成功（302），密码已哈希 pbkdf2_sha256$，可正确登录
+[PASS] 错误信息正确挂在 password2 字段上
+```
+
+对照 Java：这相当于在 Bean Validation 里写了个 `@AssertTrue` 方法但字段名写错，
+校验器永远不会调用它——Python 动态语言下这类错更隐蔽，编译期毫无提示。
+
 ## 与原项目的关系
 
 - 原 `Day16/Open-ITBlog` 零改动，`git status` 里没有它的 diff。
