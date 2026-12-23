@@ -52,6 +52,8 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    'my_blog.middleware.RequestLogMiddleware',
+    # 'my_blog.middleware.LoginRequiredMiddleware',  # 对照 Day10 的全局登录拦截，按需启用
 ]
 
 ROOT_URLCONF = 'my_blog.urls'

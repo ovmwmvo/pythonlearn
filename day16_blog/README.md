@@ -105,6 +105,30 @@ cd D:/file_py/python/practice/day16_blog
 对照 Java：相当于 Service 层 `findAll()` 查全表，再让 JSP/Thymeleaf 用 `if` 过滤——
 结果虽对，但查了大量无用数据，且逻辑散落在两层，哪天模板改了就漏。
 
+## 第 4 阶段选学：Day10 自定义中间件对照
+
+`my_blog/middleware.py` 对照 `Day10/itstyle/news/middleware.py` 的 `SimpleMiddleware`，
+给出两个现代版实现，验证脚本 `verify_middleware.py`：
+
+```bash
+../../.venv/Scripts/python.exe verify_middleware.py
+```
+
+| Day10 原版问题 | 现代版修法 |
+|---|---|
+| `print(request.method)` / `print(request.path)` 调试残留 | `RequestLogMiddleware` 用 `logging` 记录 method/path/status/耗时 |
+| 白名单写死 `'/login/'`，但 `urls.py` 里没有该路由（实际登录页是 `'/'`）→ 访问任何页都被弹回，登录后也出不去 | `reverse()` 生成白名单，同时放行 `'/'` 和 `'/userprofile/login/'` |
+| 手写 `request.session.get('user')` 绕过 Django auth | 用 `request.user.is_authenticated` |
+| 未登录一律 302，Ajax 拿到 302 不会跳转 | `X-Requested-With == 'XMLHttpRequest'` 时返回 401 JSON，浏览器页面才 302 + `?next=` |
+| 继承 `MiddlewareMixin`（旧式） | `__init__(get_response)` + `__call__(request)` 现代写法 |
+
+`RequestLogMiddleware` 已在 `settings.MIDDLEWARE` 启用；`LoginRequiredMiddleware` 默认注释，
+验证时用 `override_settings` 临时开启，不影响其他页面回归。
+
+实测日志：`INFO:my_blog.middleware:GET / -> 200 (34.9ms)`；5 个用例全 PASS。
+对照 Java：≈ Spring 的 `OncePerRequestFilter` / `HandlerInterceptor`，
+前置钩子返回响应即短路，view 不执行；`process_exception` ≈ `HandlerExceptionResolver`。
+
 ## 与原项目的关系
 
 - 原 `Day16/Open-ITBlog` 零改动，`git status` 里没有它的 diff。
