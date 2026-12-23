@@ -18,7 +18,8 @@
 | `tpl_demo.py` | Day16 模板层 | 独立启动 Django 模板引擎，演示继承、include、block、过滤器、URL 反向解析 |
 | `tpl/*.html` | 同上 | Day16 `templates/` 的精简修复版（`{% load staticfiles %}` → `{% load static %}`） |
 | `day16_blog/` | Day16 `Open-ITBlog` | 适配 Django 6 并修完 3 组 bug 的可运行博客，含中间件对照与验证脚本 |
-| `tests/` | 全部练习 | pytest 测试套件，23 个用例 |
+| `bookctl.py` | 第 4 周综合练习（429 行） | 把爬虫、代理池、重试、logging、SQLite 参数化入库串成完整 CLI 工具 |
+| `tests/` | 全部练习 | pytest 测试套件，32 个用例 |
 
 ## 环境
 
@@ -51,7 +52,22 @@ MALL_DB_PASSWORD='<你的数据库密码>' .venv/Scripts/python.exe practice/cra
 不设置该变量时，离线闭环与模板演示仍可正常运行，MySQL 段会自动跳过。
 
 可选环境变量：`MALL_DB_HOST`、`MALL_DB_PORT`、`MALL_DB_USER`、`MALL_DB_NAME`、
-`PROXY_LIST`（逗号分隔的代理列表，供 `crawl_online.py` 的代理池使用）。
+`PROXY_LIST`（逗号分隔的代理列表，供 `crawl_online.py` 与 `bookctl.py` 使用）。
+
+### 综合工具 `bookctl.py`
+
+```bash
+# 无网络也能跑的内置样例
+.venv/Scripts/python.exe practice/bookctl.py --db /tmp/books.db crawl --offline
+.venv/Scripts/python.exe practice/bookctl.py --db /tmp/books.db list --min-price 50 --order price
+.venv/Scripts/python.exe practice/bookctl.py --db /tmp/books.db search history
+.venv/Scripts/python.exe practice/bookctl.py --db /tmp/books.db stats
+.venv/Scripts/python.exe practice/bookctl.py --db /tmp/books.db export --format json
+
+# 真网络抓取（books.toscrape.com 沙盒站，支持分页、代理、超时重试）
+.venv/Scripts/python.exe practice/bookctl.py crawl --pages 2 --limit 10
+PROXY_LIST='1.1.1.1:8080,2.2.2.2:8080' .venv/Scripts/python.exe practice/bookctl.py crawl --limit 5
+```
 
 ## 测试
 
@@ -60,7 +76,7 @@ cd practice
 ../.venv/Scripts/python.exe -m pytest -v
 ```
 
-23 个用例，覆盖全部练习与博客适配版，**不依赖网络、MySQL 密码或外部服务**：
+32 个用例，覆盖全部练习、`bookctl.py` 与博客适配版，**不依赖网络、MySQL 密码或外部服务**：
 
 | 测试文件 | 覆盖内容 | 隔离手段 |
 |---|---|---|
@@ -69,6 +85,7 @@ cd practice
 | `test_crawl_to_db.py` | 目录解析、`\xa0` 替换、SQLite 闭环与可重复运行 | `DB_FILE` 指向 `tmp_path` |
 | `test_crawl_online.py` | 代理池轮转/摘除/环境变量、重试与异常统计 | monkeypatch `session.get` |
 | `test_tpl_demo.py` | 模板继承、过滤器、URL 反向解析、`staticfiles` 报错 | 子进程（隔离 `settings.configure`） |
+| `test_bookctl.py` | `bookctl` 代理池、解析、重试、幂等入库、5 个子命令端到端 | `tmp_path` + monkeypatch |
 | `test_day16_blog.py` | Django check、5 个页面、登录保护、3 组修复验证脚本 | 子进程（隔离 `DJANGO_SETTINGS_MODULE`） |
 
 `pytest.ini` 里 `testpaths = tests`，避免误收集 `day16_blog/article/tests.py`。
