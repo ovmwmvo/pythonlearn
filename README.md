@@ -74,6 +74,9 @@ cd practice
 `pytest.ini` 里 `testpaths = tests`，避免误收集 `day16_blog/article/tests.py`。
 新增依赖 `pytest==9.2.0` 已记入项目根目录 `requirements.txt`。
 
+> 上面命令按本地工作区布局（`practice/` 位于 `D:\file_py\python` 下）书写。
+> 从 GitHub clone 本仓库后，仓库根就是 `practice/` 的内容，把 `../.venv/Scripts/python.exe practice/` 换成 `python` 即可。
+
 ## 约定
 
 - 所有脚本都有 `if __name__ == '__main__'` 保护，被 `import` 时不会触发副作用。
