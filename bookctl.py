@@ -171,6 +171,12 @@ class BookStore:
         with self.connect() as conn:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
+    def get_by_id(self, book_id):
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM books WHERE id = :id",
+                               {"id": book_id}).fetchone()
+            return dict(row) if row is not None else None
+
     def search(self, keyword):
         sql = """
             SELECT * FROM books
@@ -293,6 +299,11 @@ class MysqlBookStore:
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         sql = f"SELECT * FROM books{clause} ORDER BY {ALLOWED_ORDER.get(order, 'title')}"
         return [dict(r) for r in self._execute(sql, params, fetch="all")]
+
+    def get_by_id(self, book_id):
+        row = self._execute("SELECT * FROM books WHERE id = %(id)s",
+                            {"id": book_id}, fetch="one")
+        return dict(row) if row is not None else None
 
     def search(self, keyword):
         sql = """
