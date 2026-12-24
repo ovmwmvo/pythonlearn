@@ -18,8 +18,9 @@
 | `tpl_demo.py` | Day16 模板层 | 独立启动 Django 模板引擎，演示继承、include、block、过滤器、URL 反向解析 |
 | `tpl/*.html` | 同上 | Day16 `templates/` 的精简修复版（`{% load staticfiles %}` → `{% load static %}`） |
 | `day16_blog/` | Day16 `Open-ITBlog` | 适配 Django 6 并修完 3 组 bug 的可运行博客，含中间件对照与验证脚本 |
-| `bookctl.py` | 第 4 周综合练习（429 行） | 把爬虫、代理池、重试、logging、SQLite 参数化入库串成完整 CLI 工具 |
-| `tests/` | 全部练习 | pytest 测试套件，32 个用例 |
+| `bookctl.py` | 第 4/5 周综合练习 | 把爬虫、代理池、重试、logging、SQLite/MySQL 参数化入库串成完整 CLI 工具 |
+| `schema_mysql.sql` | 同上 | MySQL 建表脚本，供具备 CREATE 权限的账号手工执行 |
+| `tests/` | 全部练习 | pytest 测试套件，39 个用例 |
 
 ## 环境
 
@@ -67,7 +68,15 @@ MALL_DB_PASSWORD='<你的数据库密码>' .venv/Scripts/python.exe practice/cra
 # 真网络抓取（books.toscrape.com 沙盒站，支持分页、代理、超时重试）
 .venv/Scripts/python.exe practice/bookctl.py crawl --pages 2 --limit 10
 PROXY_LIST='1.1.1.1:8080,2.2.2.2:8080' .venv/Scripts/python.exe practice/bookctl.py crawl --limit 5
+
+# MySQL 后端（复用 pool_fixed.MyPymysqlPool 连接池，凭据走 MALL_DB_* 环境变量）
+MALL_DB_PASSWORD='<密码>' .venv/Scripts/python.exe practice/bookctl.py --backend mysql crawl --offline
+MALL_DB_PASSWORD='<密码>' BOOKCTL_DB_BACKEND=mysql .venv/Scripts/python.exe practice/bookctl.py stats
 ```
+
+MySQL 后端会自动建 `books` 表；若账号无 CREATE 权限，可先用有权限的账号执行
+`schema_mysql.sql`，再设 `BOOKCTL_MYSQL_SKIP_DDL=1` 跳过自动建表。连接参数来自
+`MALL_DB_HOST` / `MALL_DB_PORT` / `MALL_DB_USER` / `MALL_DB_PASSWORD` / `MALL_DB_NAME`。
 
 ## 测试
 
@@ -76,7 +85,7 @@ cd practice
 ../.venv/Scripts/python.exe -m pytest -v
 ```
 
-32 个用例，覆盖全部练习、`bookctl.py` 与博客适配版，**不依赖网络、MySQL 密码或外部服务**：
+39 个用例，覆盖全部练习、`bookctl.py` 双后端与博客适配版，**不依赖网络、MySQL 密码或外部服务**：
 
 | 测试文件 | 覆盖内容 | 隔离手段 |
 |---|---|---|
@@ -86,6 +95,7 @@ cd practice
 | `test_crawl_online.py` | 代理池轮转/摘除/环境变量、重试与异常统计 | monkeypatch `session.get` |
 | `test_tpl_demo.py` | 模板继承、过滤器、URL 反向解析、`staticfiles` 报错 | 子进程（隔离 `settings.configure`） |
 | `test_bookctl.py` | `bookctl` 代理池、解析、重试、幂等入库、5 个子命令端到端 | `tmp_path` + monkeypatch |
+| `test_mysql_backend.py` | MySQL 后端方言 `%(name)s` / `ON DUPLICATE KEY`、ORDER BY 白名单、1142 权限诊断 | 假 `PooledDB` 离线验证 |
 | `test_day16_blog.py` | Django check、5 个页面、登录保护、3 组修复验证脚本 | 子进程（隔离 `DJANGO_SETTINGS_MODULE`） |
 
 `pytest.ini` 里 `testpaths = tests`，避免误收集 `day16_blog/article/tests.py`。

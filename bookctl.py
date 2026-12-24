@@ -11,6 +11,7 @@
 | 超时重试 + RequestException 统计 | 第 11 课 crawl_online |
 | logging 分级输出 | 第 11 课 |
 | sqlite3 参数化占位符、DictCursor 风格 | 第 7/8 课 pool_fixed / crawl_to_db |
+| MySQL 连接池 + `%(name)s` 占位符 | 第 5 周：`pool_fixed.MyPymysqlPool` |
 | dataclass、if __name__ 保护 | 第 5/6/8 课 |
 
 用法示例：
@@ -30,6 +31,7 @@ import re
 import sqlite3
 import sys
 import time
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -37,6 +39,7 @@ from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
+from pymysql.cursors import DictCursor
 
 LOGGER = logging.getLogger("bookctl")
 BASE_URL = "http://books.toscrape.com/"
@@ -179,6 +182,138 @@ class BookStore:
             conn.execute("DELETE FROM books")
 
 
+MYSQL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS books (
+    id          INT AUTO_INCREMENT PRIMARY KEY,
+    title       VARCHAR(255) NOT NULL,
+    price       DECIMAL(10, 2) NOT NULL,
+    category    VARCHAR(100) NOT NULL DEFAULT '',
+    description TEXT,
+    url         VARCHAR(500) NOT NULL UNIQUE,
+    crawled_at  VARCHAR(32) NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+"""
+
+ALLOWED_ORDER = {"title": "title", "price": "price", "newest": "crawled_at DESC"}
+
+
+class MysqlBookStore:
+    """MySQL 后端：复用第 7 课修好的 pool_fixed.MyPymysqlPool 连接池。
+
+    与 SQLite 版的方法签名完全一致，上层命令无需知道底层是哪种数据库。
+    差异只在方言：pymysql 用 %(name)s 占位符、ON DUPLICATE KEY UPDATE、DictCursor。
+    连接参数全部来自 pool_fixed.Config（MALL_DB_* 环境变量），不硬编码凭据。
+    """
+
+    def __init__(self, pool=None):
+        if pool is None:
+            from pool_fixed import MyPymysqlPool
+            MyPymysqlPool()                       # 触发 Config 校验并建类属性池
+            pool = MyPymysqlPool.get_pool()
+        self.pool = pool
+        if os.environ.get("BOOKCTL_MYSQL_SKIP_DDL") != "1":
+            self._ensure_schema()
+
+    def _execute(self, sql, params=None, many=False, fetch=None):
+        with closing(self.pool.connection()) as conn:
+            cur = conn.cursor(DictCursor)
+            try:
+                if many:
+                    cur.executemany(sql, params)
+                else:
+                    cur.execute(sql, params or ())
+                if fetch == "all":
+                    return cur.fetchall()
+                if fetch == "one":
+                    return cur.fetchone()
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                cur.close()
+
+    def _ensure_schema(self):
+        try:
+            self._execute(MYSQL_SCHEMA)
+        except Exception as e:
+            if getattr(e, "args", ()) and e.args[0] == 1142:
+                raise RuntimeError(
+                    "当前 MySQL 账号无 CREATE 权限，无法自动建 books 表。"
+                    "请用有权限的账号执行 schema_mysql.sql，或设置 BOOKCTL_MYSQL_SKIP_DDL=1 跳过建表。"
+                ) from e
+            raise
+
+    def upsert_many(self, books):
+        sql = """
+            INSERT INTO books (title, price, category, description, url, crawled_at)
+            VALUES (%(title)s, %(price)s, %(category)s, %(description)s, %(url)s, %(crawled_at)s)
+            ON DUPLICATE KEY UPDATE
+                title=VALUES(title), price=VALUES(price),
+                category=VALUES(category), description=VALUES(description),
+                crawled_at=VALUES(crawled_at)
+        """
+        payload = [b.to_dict() for b in books]
+        if payload:
+            self._execute(sql, payload, many=True)
+        return len(payload)
+
+    def list_books(self, category=None, min_price=None, max_price=None, order="title"):
+        where, params = [], {}
+        if category:
+            where.append("category LIKE %(category)s")
+            params["category"] = f"%{category}%"
+        if min_price is not None:
+            where.append("price >= %(min_price)s")
+            params["min_price"] = min_price
+        if max_price is not None:
+            where.append("price <= %(max_price)s")
+            params["max_price"] = max_price
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        sql = f"SELECT * FROM books{clause} ORDER BY {ALLOWED_ORDER.get(order, 'title')}"
+        return [dict(r) for r in self._execute(sql, params, fetch="all")]
+
+    def search(self, keyword):
+        sql = """
+            SELECT * FROM books
+            WHERE title LIKE %(kw)s OR description LIKE %(kw)s OR category LIKE %(kw)s
+            ORDER BY title
+        """
+        return [dict(r) for r in self._execute(sql, {"kw": f"%{keyword}%"}, fetch="all")]
+
+    def stats(self):
+        row = self._execute(
+            "SELECT COUNT(*) AS total, MIN(price) AS min_p, MAX(price) AS max_p, "
+            "AVG(price) AS avg_p, MAX(crawled_at) AS last FROM books",
+            fetch="one",
+        )
+        cats = self._execute(
+            "SELECT category, COUNT(*) AS n FROM books GROUP BY category ORDER BY n DESC",
+            fetch="all",
+        )
+        return {
+            "total": row["total"],
+            "min_price": row["min_p"],
+            "max_price": row["max_p"],
+            "avg_price": round(row["avg_p"], 2) if row["avg_p"] is not None else None,
+            "last_crawled": row["last"],
+            "categories": {c["category"]: c["n"] for c in cats},
+        }
+
+    def clear(self):
+        self._execute("DELETE FROM books")
+
+
+def open_store(backend=None, db=None, mysql_pool=None):
+    """存储层工厂：命令行 --backend 或 BOOKCTL_DB_BACKEND 决定用哪个后端。"""
+    backend = backend or os.environ.get("BOOKCTL_DB_BACKEND", "sqlite")
+    if backend == "sqlite":
+        return BookStore(db or DEFAULT_DB)
+    if backend == "mysql":
+        return MysqlBookStore(pool=mysql_pool)
+    raise ValueError(f"未知后端: {backend}（可选 sqlite / mysql）")
+
+
 class BookCrawler:
     """请求层：统一超时、重试、代理切换与异常统计。"""
 
@@ -307,7 +442,7 @@ def configure_logging(level):
 
 
 def cmd_crawl(args):
-    store = BookStore(args.db)
+    store = open_store(args.backend, args.db)
     if args.clear:
         store.clear()
         LOGGER.info("已清空旧数据")
@@ -321,13 +456,14 @@ def cmd_crawl(args):
         books = crawler.crawl(max_pages=args.pages, limit=args.limit)
         LOGGER.info("抓取统计: %s  失败URL: %d", crawler.stats, len(crawler.errors))
     n = store.upsert_many(books)
-    LOGGER.info("写入/更新 %d 本到 %s", n, store.path)
-    print(f"完成：{n} 本 -> {store.path}")
+    target = getattr(store, "path", "MySQL")
+    LOGGER.info("写入/更新 %d 本到 %s", n, target)
+    print(f"完成：{n} 本 -> {target}")
     return 0
 
 
 def cmd_list(args):
-    rows = BookStore(args.db).list_books(
+    rows = open_store(args.backend, args.db).list_books(
         category=args.category, min_price=args.min_price,
         max_price=args.max_price, order=args.order,
     )
@@ -338,7 +474,7 @@ def cmd_list(args):
 
 
 def cmd_search(args):
-    rows = BookStore(args.db).search(args.keyword)
+    rows = open_store(args.backend, args.db).search(args.keyword)
     for r in rows:
         print(f"{r['id']:>3}  {r['price']:>7.2f}  {r['title']}")
         if r["description"]:
@@ -348,7 +484,7 @@ def cmd_search(args):
 
 
 def cmd_stats(args):
-    s = BookStore(args.db).stats()
+    s = open_store(args.backend, args.db).stats()
     print(f"总数: {s['total']}")
     print(f"价格: 最低 {s['min_price']} / 最高 {s['max_price']} / 平均 {s['avg_price']}")
     print(f"最近抓取: {s['last_crawled']}")
@@ -359,7 +495,7 @@ def cmd_stats(args):
 
 
 def cmd_export(args):
-    rows = BookStore(args.db).list_books(order="title")
+    rows = open_store(args.backend, args.db).list_books(order="title")
     if args.format == "json":
         text = json.dumps(rows, ensure_ascii=False, indent=2)
     else:
@@ -381,6 +517,8 @@ def cmd_export(args):
 def build_parser():
     parser = argparse.ArgumentParser(prog="bookctl", description="书籍采集与检索命令行工具")
     parser.add_argument("--db", default=str(DEFAULT_DB), help="SQLite 数据库路径")
+    parser.add_argument("--backend", default=None, choices=["sqlite", "mysql"],
+                        help="存储后端，默认读 BOOKCTL_DB_BACKEND，否则 sqlite")
     parser.add_argument("--log-level", default="INFO",
                         choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -422,7 +560,11 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
     configure_logging(args.log_level)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (RuntimeError, ValueError) as e:
+        LOGGER.error("%s", e)
+        return 1
 
 
 if __name__ == "__main__":
