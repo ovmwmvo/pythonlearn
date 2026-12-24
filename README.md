@@ -21,17 +21,20 @@
 | `bookctl.py` | 第 4/5 周综合练习 | 把爬虫、代理池、重试、logging、SQLite/MySQL 参数化入库串成完整 CLI 工具 |
 | `schema_mysql.sql` | 同上 | MySQL 建表脚本，供具备 CREATE 权限的账号手工执行 |
 | `redis_proxy_pool.py` | Day24 `Predis.py`/`redis.py`/`spider.py` | 现代 redis-py 对照：连接池单例、ZSET 代理池与失败摘除、废弃 `hmset` 替换 |
-| `tests/` | 全部练习 | pytest 测试套件，50 个用例 |
+| `cv_face_detect.py` | Day09 五份人脸/视频脚本 | 面向 `FaceDetector` 接口：YuNet ONNX + Haar 兼容层、边界安全裁剪、无头视频统计 |
+| `cv_plate_locator.py` | Day21 `car/car.py` | 向量化蓝牌掩码（修 uint8 溢出）、`np.intp`、四顶点排序与透视校正 |
+| `tests/` | 全部练习 | pytest 测试套件，62 个用例 |
 
 ## 环境
 
 Python 3.14 虚拟环境，主要依赖：
 
 ```
-pip install requests beautifulsoup4 pymysql DBUtils Django markdown
+pip install requests beautifulsoup4 pymysql DBUtils Django markdown redis numpy opencv-python-headless
 ```
 
 `sqlite3`、`os`、`logging`、`dataclasses`、`abc`、`urllib.parse` 均为标准库。
+本机 `.venv` 装的是 `opencv-python==5.1.0.95` + `numpy==2.5.5`；CI 用 `opencv-python-headless` 免 GUI。
 
 ## 运行
 
@@ -106,6 +109,35 @@ MySQL 后端会自动建 `books` 表；若账号无 CREATE 权限，可先用有
 
 本机未启动 Redis 时 `probe` 会打印明确诊断并以退出码 1 结束；测试用内存假客户端离线覆盖。
 
+### 第 7 周：Day09 / Day21 OpenCV 现代版对照
+
+本机环境 **OpenCV 5.1 + NumPy 2.5**，两份原代码都能直接复现硬故障：
+
+- Day09：`cv2.CascadeClassifier` 已被 OpenCV 5 移除 → `AttributeError`
+- Day21：`np.int0` 已被 NumPy 2.0 移除 → `AttributeError`；同时原逐像素
+  `(uint8(H)-115)**2` 触发 `RuntimeWarning: overflow`，H=90 这类非蓝色会被双重溢出误判
+
+`cv_plate_locator.py` 把 480×640 双重 Python 循环改为 int16 向量化掩码，**实测 545ms → 2.5ms（约 220×）**：
+形态学去噪 → `boundingRect` 打分（先判 `h>0`，空轮廓返回 None）→ `cv2.boxPoints().astype(np.intp)`
+→ 四顶点按 `(x+y)`/`(x-y)` 排序 → `getPerspectiveTransform` 拉正到 440×140。
+在 `Day21/car/img/` 5 张真实素材上 3 张命中（0/3/4），1 号蓝牌泛紫、5 号黑牌不命中；
+若盲目放宽红通道阈值到 `r<80` 会 5 张全"命中"，但 5 号实为地面蓝色误检——这是阈值调参的典型权衡。
+
+```bash
+.venv/Scripts/python.exe practice/cv_plate_locator.py --output-dir /tmp/plate
+.venv/Scripts/python.exe practice/cv_plate_locator.py --image Day21/car/img/0.jpg
+```
+
+`cv_face_detect.py` 定义 `FaceDetector` 接口（对照 Java `interface`），业务层不依赖具体检测器：
+`YuNetDetector` 用 OpenCV Zoo 的 ONNX 模型（需 `--model` 指向
+`face_detection_yunet_2023mar.onnx`，缺失时给出下载地址与明确报错），`CascadeDetector`
+保留作 OpenCV 4.x 兼容层；`pad_crop()` 修负索引越界，统一 OpenCV BGR 绘制，视频扫描带
+`try/finally` 释放且不依赖 GUI，测试可注入假检测器离线跑通图片与视频全链路。
+
+```bash
+.venv/Scripts/python.exe practice/cv_face_detect.py --backend yunet --model <yuNet.onnx> --image Day09/images/heying.jpg
+```
+
 ## 测试
 
 ```bash
@@ -113,7 +145,8 @@ cd practice
 ../.venv/Scripts/python.exe -m pytest -v
 ```
 
-50 个用例，覆盖全部练习、`bookctl.py` 双后端、Redis 代理池与博客适配版，**不依赖网络、MySQL/Redis 服务或外部凭据**：
+62 个用例，覆盖全部练习、`bookctl.py` 双后端、Redis 代理池、OpenCV 现代版与博客适配版，
+**不依赖网络、MySQL/Redis 服务、GUI、摄像头或外部凭据**：
 
 | 测试文件 | 覆盖内容 | 隔离手段 |
 |---|---|---|
@@ -125,6 +158,7 @@ cd practice
 | `test_bookctl.py` | `bookctl` 代理池、解析、重试、幂等入库、5 个子命令端到端 | `tmp_path` + monkeypatch |
 | `test_mysql_backend.py` | MySQL 后端方言 `%(name)s` / `ON DUPLICATE KEY`、ORDER BY 白名单、1142 权限诊断 | 假 `PooledDB` 离线验证 |
 | `test_redis_proxy_pool.py` | 连接池复用、环境变量凭据、现代 API（无 `hmset`）、ZSET 代理池、`bookctl` 回写 | 内存假 Redis 客户端（不提供 `hmset`） |
+| `test_cv_modern.py` | uint8 溢出修复、向量化掩码、真车牌定位、四顶点排序、人脸接口/裁剪/图片与视频链路 | 合成图 + 临时 AVI + 假检测器 |
 | `test_day16_blog.py` | Django check、5 个页面、登录保护、3 组修复验证脚本 | 子进程（隔离 `DJANGO_SETTINGS_MODULE`） |
 
 `pytest.ini` 里 `testpaths = tests`，避免误收集 `day16_blog/article/tests.py`。
