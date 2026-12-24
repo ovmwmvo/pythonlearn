@@ -1,5 +1,11 @@
 name: pytest
 
+# windows-latest 默认控制台编码为 cp1252，中文日志在子进程中会触发
+# 'charmap' codec can't encode characters；统一强制 UTF-8 模式。
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+
 on:
   push:
     branches: [main]

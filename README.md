@@ -361,3 +361,6 @@ GUI、摄像头、仓库外教学素材或外部凭据**（真机集成测试仅
 - 所有脚本都有 `if __name__ == '__main__'` 保护，被 `import` 时不会触发副作用。
 - 数据库参数一律用参数化占位符（pymysql `%(name)s` / sqlite3 `:name`），不拼接 SQL。
 - 密码、内网地址不硬编码；运行产物 `*.db` 与 IDE 配置不进版本库。
+- 日志与提示含中文：在英文版 Windows（cp1252 控制台）运行前设
+  `PYTHONUTF8=1 PYTHONIOENCODING=utf-8`，否则子进程写中文日志会触发
+  `'charmap' codec can't encode characters`；GitHub Actions 已在 workflow 中统一配置。
