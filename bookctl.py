@@ -14,6 +14,7 @@
 | MySQL 连接池 + `%(name)s` 占位符 | 第 5 周：`pool_fixed.MyPymysqlPool` |
 | Redis ZSET 代理池 + 失败摘除回写 | 第 6 周：`redis_proxy_pool.RedisProxyPool` |
 | dataclass、if __name__ 保护 | 第 5/6/8 课 |
+| 车牌检测+识别闭环 → 通行台账 | 第 11/12 周：`plate_ocr_pipeline` + `ppocr_ocr` |
 
 用法示例：
     python bookctl.py crawl --pages 2 --limit 10
@@ -22,6 +23,10 @@
     python bookctl.py search python
     python bookctl.py stats
     python bookctl.py export --format json
+    python bookctl.py plate-capture --image Day21/car/img/0.jpg --camera 东门
+    python bookctl.py plate-list --plate 苏C --order newest
+    python bookctl.py plate-stats
+    python bookctl.py plate-export --format csv --output passages.csv
 """
 import argparse
 import csv
@@ -346,6 +351,270 @@ def open_store(backend=None, db=None, mysql_pool=None):
     raise ValueError(f"未知后端: {backend}（可选 sqlite / mysql）")
 
 
+# ---- 第 12 周：车牌通行台账（沿用同一套双后端 / 参数化 / 白名单约定） ----
+
+PASSAGE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS plate_passages (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    plate_no      TEXT NOT NULL,
+    plate_display TEXT NOT NULL,
+    rec_score     REAL NOT NULL,
+    det_score     REAL NOT NULL,
+    camera        TEXT NOT NULL DEFAULT '',
+    image_path    TEXT NOT NULL DEFAULT '',
+    passed_at     TEXT NOT NULL,
+    source        TEXT NOT NULL DEFAULT 'ocr',
+    UNIQUE(plate_no, camera, image_path)
+);
+"""
+
+PASSAGE_INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_passages_plate ON plate_passages(plate_no);
+CREATE INDEX IF NOT EXISTS idx_passages_time ON plate_passages(passed_at);
+"""
+
+MYSQL_PASSAGE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS plate_passages (
+    id            INT AUTO_INCREMENT PRIMARY KEY,
+    plate_no      VARCHAR(16) NOT NULL,
+    plate_display VARCHAR(32) NOT NULL,
+    rec_score     DECIMAL(6, 4) NOT NULL,
+    det_score     DECIMAL(6, 4) NOT NULL,
+    camera        VARCHAR(64) NOT NULL DEFAULT '',
+    image_path    VARCHAR(500) NOT NULL DEFAULT '',
+    passed_at     VARCHAR(32) NOT NULL,
+    source        VARCHAR(32) NOT NULL DEFAULT 'ocr',
+    UNIQUE KEY uk_passage (plate_no, camera, image_path),
+    KEY idx_passages_plate (plate_no),
+    KEY idx_passages_time (passed_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+"""
+
+PASSAGE_ORDER = {
+    "newest": "passed_at DESC, id DESC",
+    "oldest": "passed_at ASC, id ASC",
+    "plate": "plate_no ASC, id DESC",
+}
+
+
+def normalize_plate(text):
+    """规范化车牌号：全角转半角、去掉 `·`/`-`/空格等分隔符、转大写。
+
+    例：「苏C·LL866」→「苏CLL866」，「黑Ｅ９９９９９」→「黑E99999」。
+    入库与检索共用同一函数，避免用户输不输分隔符导致查不到。
+    """
+    import unicodedata
+    s = unicodedata.normalize("NFKC", text or "")
+    return re.sub(r"[\s·•\-—_.]+", "", s).upper()
+
+
+@dataclass
+class PlatePassage:
+    """一条通行记录。
+
+    `plate_no` 是去掉 `·`/`-`/空格并大写后的规范化车牌号，便于检索与统计；
+    `plate_display` 保留 OCR 原始输出。同一车牌可多次通行，因此不以车牌唯一，
+    而以 (plate_no, camera, image_path) 作为幂等键——重复识别同一张照片不重复记账。
+    """
+    plate_no: str
+    plate_display: str
+    rec_score: float
+    det_score: float
+    camera: str = ""
+    image_path: str = ""
+    passed_at: str = ""
+    source: str = "ocr"
+
+    def to_dict(self):
+        return asdict(self)
+
+
+class PassageStore:
+    """通行台账 SQLite 持久化层：与 BookStore 一样，所有 SQL 参数化。"""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.connect() as conn:
+            conn.executescript(PASSAGE_SCHEMA + PASSAGE_INDEXES)
+
+    def connect(self):
+        conn = sqlite3.connect(self.path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def upsert_many(self, passages):
+        sql = """
+            INSERT INTO plate_passages
+                (plate_no, plate_display, rec_score, det_score,
+                 camera, image_path, passed_at, source)
+            VALUES (:plate_no, :plate_display, :rec_score, :det_score,
+                    :camera, :image_path, :passed_at, :source)
+            ON CONFLICT(plate_no, camera, image_path) DO UPDATE SET
+                plate_display=excluded.plate_display,
+                rec_score=excluded.rec_score,
+                det_score=excluded.det_score
+        """
+        payload = [p.to_dict() for p in passages]
+        with self.connect() as conn:
+            conn.executemany(sql, payload)
+        return len(payload)
+
+    def list_passages(self, plate=None, camera=None, order="newest", limit=100):
+        where, params = [], {}
+        if plate:
+            where.append("(plate_no LIKE :plate OR plate_display LIKE :plate)")
+            params["plate"] = f"%{plate.strip()}%"
+        if camera:
+            where.append("camera LIKE :camera")
+            params["camera"] = f"%{camera.strip()}%"
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        sql = (f"SELECT * FROM plate_passages{clause} "
+               f"ORDER BY {PASSAGE_ORDER.get(order, PASSAGE_ORDER['newest'])} LIMIT :limit")
+        params["limit"] = max(1, min(int(limit), 500))
+        with self.connect() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def stats(self):
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS total, COUNT(DISTINCT plate_no) AS plates, "
+                "AVG(rec_score) AS avg_rec, MAX(passed_at) AS last FROM plate_passages"
+            ).fetchone()
+            by_plate = conn.execute(
+                "SELECT plate_no, COUNT(*) AS n FROM plate_passages "
+                "GROUP BY plate_no ORDER BY n DESC, plate_no LIMIT 10"
+            ).fetchall()
+            by_camera = conn.execute(
+                "SELECT camera, COUNT(*) AS n FROM plate_passages "
+                "GROUP BY camera ORDER BY n DESC"
+            ).fetchall()
+        return {
+            "total": row["total"],
+            "unique_plates": row["plates"],
+            "avg_rec_score": round(row["avg_rec"], 4) if row["avg_rec"] is not None else None,
+            "last_passed": row["last"],
+            "by_plate": {r["plate_no"]: r["n"] for r in by_plate},
+            "by_camera": {r["camera"]: r["n"] for r in by_camera},
+        }
+
+    def clear(self):
+        with self.connect() as conn:
+            conn.execute("DELETE FROM plate_passages")
+
+
+class MysqlPassageStore:
+    """MySQL 通行台账后端；方法签名与 PassageStore 完全一致。"""
+
+    def __init__(self, pool=None):
+        if pool is None:
+            from pool_fixed import MyPymysqlPool
+            MyPymysqlPool()
+            pool = MyPymysqlPool.get_pool()
+        self.pool = pool
+        if os.environ.get("BOOKCTL_MYSQL_SKIP_DDL") != "1":
+            self._ensure_schema()
+
+    def _execute(self, sql, params=None, many=False, fetch=None):
+        with closing(self.pool.connection()) as conn:
+            cur = conn.cursor(DictCursor)
+            try:
+                if many:
+                    cur.executemany(sql, params)
+                else:
+                    cur.execute(sql, params or ())
+                if fetch == "all":
+                    return cur.fetchall()
+                if fetch == "one":
+                    return cur.fetchone()
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                cur.close()
+
+    def _ensure_schema(self):
+        try:
+            self._execute(MYSQL_PASSAGE_SCHEMA)
+        except Exception as e:
+            if getattr(e, "args", ()) and e.args[0] == 1142:
+                raise RuntimeError(
+                    "当前 MySQL 账号无 CREATE 权限，无法自动建 plate_passages 表。"
+                    "请用有权限的账号执行 schema_mysql.sql，或设置 BOOKCTL_MYSQL_SKIP_DDL=1 跳过建表。"
+                ) from e
+            raise
+
+    def upsert_many(self, passages):
+        sql = """
+            INSERT INTO plate_passages
+                (plate_no, plate_display, rec_score, det_score,
+                 camera, image_path, passed_at, source)
+            VALUES (%(plate_no)s, %(plate_display)s, %(rec_score)s, %(det_score)s,
+                    %(camera)s, %(image_path)s, %(passed_at)s, %(source)s)
+            ON DUPLICATE KEY UPDATE
+                plate_display=VALUES(plate_display),
+                rec_score=VALUES(rec_score),
+                det_score=VALUES(det_score)
+        """
+        payload = [p.to_dict() for p in passages]
+        if payload:
+            self._execute(sql, payload, many=True)
+        return len(payload)
+
+    def list_passages(self, plate=None, camera=None, order="newest", limit=100):
+        where, params = [], {}
+        if plate:
+            where.append("(plate_no LIKE %(plate)s OR plate_display LIKE %(plate)s)")
+            params["plate"] = f"%{plate.strip()}%"
+        if camera:
+            where.append("camera LIKE %(camera)s")
+            params["camera"] = f"%{camera.strip()}%"
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        sql = (f"SELECT * FROM plate_passages{clause} "
+               f"ORDER BY {PASSAGE_ORDER.get(order, PASSAGE_ORDER['newest'])} LIMIT %(limit)s")
+        params["limit"] = max(1, min(int(limit), 500))
+        return [dict(r) for r in self._execute(sql, params, fetch="all")]
+
+    def stats(self):
+        row = self._execute(
+            "SELECT COUNT(*) AS total, COUNT(DISTINCT plate_no) AS plates, "
+            "AVG(rec_score) AS avg_rec, MAX(passed_at) AS last FROM plate_passages",
+            fetch="one",
+        )
+        by_plate = self._execute(
+            "SELECT plate_no, COUNT(*) AS n FROM plate_passages "
+            "GROUP BY plate_no ORDER BY n DESC, plate_no LIMIT 10",
+            fetch="all",
+        )
+        by_camera = self._execute(
+            "SELECT camera, COUNT(*) AS n FROM plate_passages "
+            "GROUP BY camera ORDER BY n DESC",
+            fetch="all",
+        )
+        return {
+            "total": row["total"],
+            "unique_plates": row["plates"],
+            "avg_rec_score": round(float(row["avg_rec"]), 4) if row["avg_rec"] is not None else None,
+            "last_passed": row["last"],
+            "by_plate": {r["plate_no"]: r["n"] for r in by_plate},
+            "by_camera": {r["camera"]: r["n"] for r in by_camera},
+        }
+
+    def clear(self):
+        self._execute("DELETE FROM plate_passages")
+
+
+def open_passage_store(backend=None, db=None, mysql_pool=None):
+    """通行台账存储层工厂，与 open_store 共用 --backend / BOOKCTL_DB_BACKEND。"""
+    backend = backend or os.environ.get("BOOKCTL_DB_BACKEND", "sqlite")
+    if backend == "sqlite":
+        return PassageStore(db or DEFAULT_DB)
+    if backend == "mysql":
+        return MysqlPassageStore(pool=mysql_pool)
+    raise ValueError(f"未知后端: {backend}（可选 sqlite / mysql）")
+
+
 class BookCrawler:
     """请求层：统一超时、重试、代理切换与异常统计。"""
 
@@ -554,6 +823,73 @@ def cmd_export(args):
     return 0
 
 
+def cmd_plate_capture(args):
+    from plate_ledger import record_paths
+    inputs = [args.image] if args.image else []
+    if args.dir:
+        inputs.append(args.dir)
+    if not inputs:
+        raise ValueError("请提供 --image 或 --dir")
+    store = open_passage_store(args.backend, args.db)
+    records = record_paths(inputs, store, camera=args.camera or "",
+                           min_text_score=args.min_text_score)
+    for r in records:
+        print(f"{r.passed_at}  {r.camera or '-':<10}  {r.plate_display:<10} "
+              f"rec={r.rec_score:.3f} det={r.det_score:.3f}")
+    print(f"完成：{len(records)} 条通行记录 -> {getattr(store, 'path', 'MySQL')}")
+    return 0
+
+
+def cmd_plate_list(args):
+    rows = open_passage_store(args.backend, args.db).list_passages(
+        plate=normalize_plate(args.plate) if args.plate else None,
+        camera=args.camera, order=args.order, limit=args.limit,
+    )
+    for r in rows:
+        print(f"{r['id']:>3}  {r['passed_at']}  {r['camera'] or '-':<10}  "
+              f"{r['plate_display']:<10} rec={r['rec_score']:.3f} det={r['det_score']:.3f}")
+    print(f"共 {len(rows)} 条")
+    return 0
+
+
+def cmd_plate_stats(args):
+    s = open_passage_store(args.backend, args.db).stats()
+    print(f"通行总数: {s['total']}  不同车牌: {s['unique_plates']}  "
+          f"平均识别分: {s['avg_rec_score']}  最近通行: {s['last_passed']}")
+    print("按卡口:")
+    for cam, n in s["by_camera"].items():
+        print(f"  {cam or '(未标注)':<16} {n}")
+    print("高频车牌:")
+    for plate, n in s["by_plate"].items():
+        print(f"  {plate:<16} {n}")
+    return 0
+
+
+def cmd_plate_export(args):
+    rows = open_passage_store(args.backend, args.db).list_passages(
+        order="oldest", limit=500,
+    )
+    if args.format == "json":
+        text = json.dumps(rows, ensure_ascii=False, indent=2)
+    else:
+        import io
+        buf = io.StringIO()
+        fieldnames = list(rows[0].keys()) if rows else [
+            "id", "plate_no", "plate_display", "rec_score", "det_score",
+            "camera", "image_path", "passed_at", "source",
+        ]
+        writer = csv.DictWriter(buf, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+        text = buf.getvalue()
+    if args.output:
+        Path(args.output).write_text(text, encoding="utf-8")
+        print(f"已导出 {len(rows)} 条 -> {args.output}")
+    else:
+        print(text)
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="bookctl", description="书籍采集与检索命令行工具")
     parser.add_argument("--db", default=str(DEFAULT_DB), help="SQLite 数据库路径")
@@ -594,6 +930,28 @@ def build_parser():
     p_export.add_argument("--format", default="json", choices=["json", "csv"])
     p_export.add_argument("--output", default=None)
     p_export.set_defaults(func=cmd_export)
+
+    p_capture = sub.add_parser("plate-capture", help="识别图片中的车牌并记入通行台账")
+    p_capture.add_argument("--image", default=None, help="单张图片路径")
+    p_capture.add_argument("--dir", default=None, help="批量识别整个目录")
+    p_capture.add_argument("--camera", default="", help="卡口/位置名称")
+    p_capture.add_argument("--min-text-score", type=float, default=0.3)
+    p_capture.set_defaults(func=cmd_plate_capture)
+
+    p_plist = sub.add_parser("plate-list", help="查询通行台账")
+    p_plist.add_argument("--plate", default=None, help="按车牌号模糊检索（忽略分隔符）")
+    p_plist.add_argument("--camera", default=None)
+    p_plist.add_argument("--order", default="newest",
+                         choices=["newest", "oldest", "plate"])
+    p_plist.add_argument("--limit", type=int, default=100)
+    p_plist.set_defaults(func=cmd_plate_list)
+
+    sub.add_parser("plate-stats", help="通行台账统计").set_defaults(func=cmd_plate_stats)
+
+    p_pexport = sub.add_parser("plate-export", help="导出通行台账 JSON / CSV")
+    p_pexport.add_argument("--format", default="json", choices=["json", "csv"])
+    p_pexport.add_argument("--output", default=None)
+    p_pexport.set_defaults(func=cmd_plate_export)
 
     return parser
 

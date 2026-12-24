@@ -12,3 +12,18 @@ CREATE TABLE IF NOT EXISTS books (
     url         VARCHAR(500) NOT NULL UNIQUE,
     crawled_at  VARCHAR(32) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS plate_passages (
+    id            INT AUTO_INCREMENT PRIMARY KEY,
+    plate_no      VARCHAR(16) NOT NULL,
+    plate_display VARCHAR(32) NOT NULL,
+    rec_score     DECIMAL(6, 4) NOT NULL,
+    det_score     DECIMAL(6, 4) NOT NULL,
+    camera        VARCHAR(64) NOT NULL DEFAULT '',
+    image_path    VARCHAR(500) NOT NULL DEFAULT '',
+    passed_at     VARCHAR(32) NOT NULL,
+    source        VARCHAR(32) NOT NULL DEFAULT 'ocr',
+    UNIQUE KEY uk_passage (plate_no, camera, image_path),
+    KEY idx_passages_plate (plate_no),
+    KEY idx_passages_time (passed_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

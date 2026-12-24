@@ -28,7 +28,8 @@
 | `cv_onnx_detect.py` | 第 10 周现代 CV 方案 | 统一 `OnnxDetector` 接口 + OpenCV Zoo 三款 ONNX：YuNet 人脸 / LPD-YuNet 车牌 / YOLOX_s |
 | `ppocr_ocr.py` | 第 11 周 PaddleOCR 现代版 | PP-OCRv4 DBNet 文本检测 + CTC 识别（`cv2.dnn` 推理，含 6625 类字符表对齐） |
 | `plate_ocr_pipeline.py` | 第 11 周检测+识别闭环 | LPD-YuNet 车牌四角点 → 透视拉正 → PP-OCRv4 识别，附 `--mode both` 通用 OCR 对照 |
-| `tests/` | 全部练习 | pytest 测试套件，133 个用例 |
+| `plate_ledger.py` | 第 12 周工程收口 | OCR → 通行台账桥接层：规范化车牌、批量目录识别、低分过滤、延迟导入 cv2 |
+| `tests/` | 全部练习 | pytest 测试套件，148 个用例 |
 
 ## 环境
 
@@ -85,9 +86,9 @@ MALL_DB_PASSWORD='<密码>' .venv/Scripts/python.exe practice/bookctl.py --backe
 MALL_DB_PASSWORD='<密码>' BOOKCTL_DB_BACKEND=mysql .venv/Scripts/python.exe practice/bookctl.py stats
 ```
 
-MySQL 后端会自动建 `books` 表；若账号无 CREATE 权限，可先用有权限的账号执行
-`schema_mysql.sql`，再设 `BOOKCTL_MYSQL_SKIP_DDL=1` 跳过自动建表。连接参数来自
-`MALL_DB_HOST` / `MALL_DB_PORT` / `MALL_DB_USER` / `MALL_DB_PASSWORD` / `MALL_DB_NAME`。
+MySQL 后端会自动建 `books` 与 `plate_passages` 两张表；若账号无 CREATE 权限，
+可先用有权限的账号执行 `schema_mysql.sql`，再设 `BOOKCTL_MYSQL_SKIP_DDL=1` 跳过自动建表。
+连接参数来自 `MALL_DB_HOST` / `MALL_DB_PORT` / `MALL_DB_USER` / `MALL_DB_PASSWORD` / `MALL_DB_NAME`。
 
 ### 第 6 周：Day24 Redis 现代版对照
 
@@ -259,6 +260,39 @@ OpenCV 5.1 / NumPy 2.5。因此直接用 PaddleOCR 官方权重经 RapidOCR 导�
 **② DBNet 四点排序**用 `x+y` 找 tl/br 后，剩下两点 x 较小的是 `bl`、较大的是 `tr`，
 写反会让透视拉正旋转 90° 而识别归零。
 
+### 第 12 周：车牌通行台账（OCR → 数据层闭环）
+
+`bookctl.py` 新增 `plate_passages` 表与 4 个子命令，`plate_ledger.py` 负责把
+第 11 周的识别结果转成 `PlatePassage` 记录。SQLite / MySQL 双后端沿用同一套
+参数化 SQL、ORDER BY 白名单与 1142 权限诊断；`books` 与 `plate_passages` 共存于同一数据库。
+
+- **规范化**：`normalize_plate()` 把全角转半角、去掉 `·`/`-`/空格并转大写，入库与检索共用
+  （`plate_no` 用于检索统计，`plate_display` 保留 OCR 原始输出）。
+- **幂等键**：`(plate_no, camera, image_path)`——重复识别同一张照片不重复记账；
+  同一车牌换卡口或换照片则是多次通行，各自入库。
+- **噪声过滤**：`--min-text-score` 默认 0.3，`capture_paths()` 与 pipeline 双重过滤。
+- **延迟导入**：只有 `plate-capture` 才加载 `cv2` 与 ONNX 模型，纯查台账不需要装 OpenCV。
+
+```bash
+# 单张 / 整个目录识别入库，标注卡口
+.venv/Scripts/python.exe practice/bookctl.py --db /tmp/ledger.db plate-capture \
+    --image Day21/car/img/0.jpg --camera 东门
+.venv/Scripts/python.exe practice/bookctl.py --db /tmp/ledger.db plate-capture \
+    --dir Day21/car/img --camera 东门 --min-text-score 0.3
+
+# 查询（带不带分隔符都能命中）、统计、导出
+.venv/Scripts/python.exe practice/bookctl.py --db /tmp/ledger.db plate-list --plate "苏C·LL866" --order newest
+.venv/Scripts/python.exe practice/bookctl.py --db /tmp/ledger.db plate-list --camera 东门 --limit 50
+.venv/Scripts/python.exe practice/bookctl.py --db /tmp/ledger.db plate-stats
+.venv/Scripts/python.exe practice/bookctl.py --db /tmp/ledger.db plate-export --format csv --output /tmp/passages.csv
+
+# MySQL 后端只需加 --backend mysql（需有 CREATE 权限或已执行 schema_mysql.sql）
+MALL_DB_PASSWORD='<密码>' .venv/Scripts/python.exe practice/bookctl.py --backend mysql plate-stats
+```
+
+真机验证：`Day21/car/img/` 5 张批量入库 4 条（噪声框「电」被 0.3 阈值过滤），
+重复执行仍为 4 条；`--plate "苏C·LL866"` 命中「苏C·LL866 (rec=0.933)」。
+
 ## 测试
 
 ```bash
@@ -266,7 +300,7 @@ cd practice
 ../.venv/Scripts/python.exe -m pytest -v
 ```
 
-133 个用例，覆盖全部练习、`bookctl.py` 双后端、HTTP API 与定时调度、Redis 代理池、
+148 个用例，覆盖全部练习、`bookctl.py` 双后端与通行台账、HTTP API 与定时调度、Redis 代理池、
 OpenCV/ONNX 与 PaddleOCR 检测+识别闭环、博客适配版，**不依赖网络、MySQL/Redis 服务、
 GUI、摄像头或外部凭据**（ONNX 真机集成测试仅在 `models/*.onnx` 存在时运行，CI 自动跳过）：
 
@@ -283,6 +317,7 @@ GUI、摄像头或外部凭据**（ONNX 真机集成测试仅在 `models/*.onnx`
 | `test_cv_modern.py` | uint8 溢出修复、向量化掩码、真车牌定位、四顶点排序、人脸接口/裁剪/图片与视频链路 | 合成图 + 临时 AVI + 假检测器 |
 | `test_cv_onnx_detect.py` | letterbox 比例、prior/anchor-free 解码、NMS 与置信度过滤、CLI；模型存在时跑 3 个真机检测 | 合成张量 + 真机模型（可选跳过） |
 | `test_ppocr_ocr.py` | 6625 字符表对齐、CTC greedy、四点排序与透视、蓝牌/黑牌闭环识别、CLI `--json`+`--output` | 合成张量 + 真机模型（可选跳过） |
+| `test_plate_ledger.py` | 车牌规范化、台账幂等与多次通行、过滤/排序白名单、MySQL 方言与 1142、OCR 桥接与 CLI、真机闭环入库 | 假 pipeline + 假 `PooledDB` + 真机模型（可选跳过） |
 | `test_bookctl_api.py` | 6 个 GET 路由、参数白名单/400、404/405、token 校验与幂等 `POST /crawl` | 临时端口 `127.0.0.1:0` + `urllib` |
 | `test_bookctl_scheduler.py` | cron 字段/OR 语义/不可能日期、间隔与不补拍、锁防重叠、异常隔离、CLI 端到端 | 注入假时钟 + `tmp_path` + 子进程 |
 | `test_day16_blog.py` | Django check、5 个页面、登录保护、3 组修复验证脚本 | 子进程（隔离 `DJANGO_SETTINGS_MODULE`） |
