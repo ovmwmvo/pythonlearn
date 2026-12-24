@@ -364,3 +364,5 @@ GUI、摄像头、仓库外教学素材或外部凭据**（真机集成测试仅
 - 日志与提示含中文：在英文版 Windows（cp1252 控制台）运行前设
   `PYTHONUTF8=1 PYTHONIOENCODING=utf-8`，否则子进程写中文日志会触发
   `'charmap' codec can't encode characters`；GitHub Actions 已在 workflow 中统一配置。
+- `day16_blog/db.sqlite3` 不进版本库，`test_day16_blog.py` 会先自动执行
+  `manage.py migrate --noinput` 建表，保证首次 clone 后直接 `pytest` 可通过。
