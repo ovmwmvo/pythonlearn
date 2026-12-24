@@ -5,8 +5,18 @@
 """
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
+
+BLOG_DIR = Path(__file__).resolve().parent.parent / "day16_blog"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def migrate_blog_db():
+    """db.sqlite3 不进 git，CI 首次 checkout 需先建表，否则报 no such table: auth_user。"""
+    r = run_script(BLOG_DIR, "manage.py", "migrate", "--noinput")
+    assert r.returncode == 0, r.stdout + r.stderr
 
 
 def run_script(blog_dir, *args):
