@@ -83,6 +83,7 @@ def test_resolve_ocr_models_missing_gives_hint(tmp_path):
         ocr.resolve_ocr_models(tmp_path, download=False)
 
 
+@ocr_ready  # CLI 先解析模型再读图，无模型时走 --download 提示而非图片报错
 def test_cli_missing_image():
     proc = subprocess.run(
         [sys.executable, str(PRACTICE / "ppocr_ocr.py"), "--image", "no_such_image.jpg"],

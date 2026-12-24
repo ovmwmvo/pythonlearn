@@ -1,4 +1,4 @@
-"""bookctl 定时抓取调度（第 9 周）：纯标准库实现 cron / 固定间隔调度。
+"""bookctl 定时调度（第 9/12 周）：纯标准库实现 cron / 固定间隔调度。
 
 对照 Java 生态：
 - `Trigger` 抽象接口 ≈ Quartz `org.quartz.Trigger` / Spring `Trigger`
@@ -16,6 +16,11 @@
     python bookctl_scheduler.py --cron "*/5 * * * *" --dry-run
     python bookctl_scheduler.py --every 30 --offline --db tmp.db --max-runs 3
     python bookctl_scheduler.py --cron "0 8 * * 1-5" --pages 2 --limit 20
+
+    # 第 12 周：定时巡检卡口截图目录，识别新图并自动记入通行台账
+    python bookctl_scheduler.py --every 60 --watch-dir ./gate_shots --camera 东门
+    python bookctl_scheduler.py --cron "*/5 * * * *" --watch-dir ./gate_shots \
+        --watch-state ./watcher.json --camera 东门 --min-text-score 0.3
 """
 import argparse
 import logging
@@ -288,7 +293,7 @@ class Scheduler:
         finished_at = self._clock()
         run = JobRun(job.name, scheduled_at, started_at, finished_at, ok, books, error)
         self._history.append(run)
-        LOGGER.info("任务 %s %s：%d 本，耗时 %.3fs%s", job.name,
+        LOGGER.info("任务 %s %s：%d 条，耗时 %.3fs%s", job.name,
                     "成功" if ok else "失败", books, run.duration,
                     f"，错误: {error}" if error else "")
         return run
@@ -368,6 +373,31 @@ def make_crawl_job(backend=None, db=None, offline=False, pages=2, limit=20,
     return run_once
 
 
+def make_plate_watch_job(scan_dir, camera="", min_text_score=0.3,
+                         backend=None, db=None, store=None, watcher=None,
+                         state_path=None):
+    """创建「增量巡检卡口截图 → OCR 识别新图 → 写入通行台账」任务。
+
+    返回本轮入库条数，与 make_crawl_job 一样符合 Scheduler 的 `int` 返回值约定。
+    依赖注入 store / watcher 便于离线测试；watcher 内部记住已处理文件签名，
+    不会每轮重复对同一批截图跑 ONNX 推理。
+    """
+    import plate_ledger
+    shared_store = store
+    shared_watcher = watcher or plate_ledger.PlateWatcher(
+        camera=camera, min_text_score=min_text_score, state_path=state_path)
+
+    def run_once():
+        target_store = shared_store or bookctl.open_passage_store(backend, db)
+        passages = shared_watcher.scan([scan_dir], target_store)
+        LOGGER.info("巡检 %s：本轮处理 %d 张新图，入库 %d 条，累计已见 %d 张",
+                    scan_dir, shared_watcher.last_scan["processed"],
+                    len(passages), len(shared_watcher.seen))
+        return len(passages)
+
+    return run_once
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="bookctl_scheduler", description="bookctl 定时抓取调度器")
@@ -390,6 +420,14 @@ def build_parser():
     parser.add_argument("--interval", type=float, default=0.2, help="请求失败重试间隔（秒）")
     parser.add_argument("--proxy-list", default=None)
     parser.add_argument("--proxy-backend", default=None, choices=["env", "redis"])
+
+    # 第 12 周：卡口截图定时巡检模式（指定 --watch-dir 后替代书籍抓取任务）
+    parser.add_argument("--watch-dir", default=None, help="卡口截图目录，启用定时巡检入库")
+    parser.add_argument("--camera", default="", help="卡口/位置名称（巡检模式）")
+    parser.add_argument("--min-text-score", type=float, default=0.3,
+                        help="车牌识别最低置信度（巡检模式，默认 0.3）")
+    parser.add_argument("--watch-state", default=None,
+                        help="巡检状态 JSON 路径，落盘后重启也不重扫历史截图")
     parser.add_argument("--log-level", default="INFO",
                         choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     return parser
@@ -400,14 +438,25 @@ def main(argv=None):
     bookctl.configure_logging(args.log_level)
     try:
         trigger = parse_trigger(args.cron, args.every)
-        job = make_crawl_job(
-            backend=args.backend, db=args.db, offline=args.offline,
-            pages=args.pages, limit=args.limit, retries=args.retries,
-            timeout=args.timeout, interval=args.interval,
-            proxy_list=args.proxy_list, proxy_backend=args.proxy_backend,
-        )
+        if args.watch_dir:
+            if args.offline:
+                raise ValueError("--offline 与 --watch-dir 不能同时使用")
+            job = make_plate_watch_job(
+                scan_dir=args.watch_dir, camera=args.camera,
+                min_text_score=args.min_text_score, backend=args.backend,
+                db=args.db, state_path=args.watch_state,
+            )
+            job_name = "plate-watch"
+        else:
+            job = make_crawl_job(
+                backend=args.backend, db=args.db, offline=args.offline,
+                pages=args.pages, limit=args.limit, retries=args.retries,
+                timeout=args.timeout, interval=args.interval,
+                proxy_list=args.proxy_list, proxy_backend=args.proxy_backend,
+            )
+            job_name = "bookctl-crawl"
         scheduler = Scheduler()
-        scheduler.add_job("bookctl-crawl", trigger, job)
+        scheduler.add_job(job_name, trigger, job)
         if args.dry_run:
             print(f"触发规则: {trigger.describe()}")
             for dt in scheduler.peek_next(5):

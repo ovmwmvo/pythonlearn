@@ -2,6 +2,7 @@
 import json
 import subprocess
 import sys
+from datetime import datetime
 
 import pytest
 
@@ -228,8 +229,9 @@ def test_cli_ledger_queries_and_export(practice_dir, tmp_path):
 
 
 @pytest.mark.skipif(
-    not (bc.Path(__file__).parent.parent / "models" / "license_plate_detection_lpd_yunet_2023mar.onnx").exists(),
-    reason="本地未下载 ONNX 模型",
+    not (bc.Path(__file__).parent.parent / "models" / "license_plate_detection_lpd_yunet_2023mar.onnx").exists()
+    or not (bc.Path(__file__).parent.parent.parent / "Day21" / "car" / "img").is_dir(),
+    reason="本地未下载 ONNX 模型或缺少 Day21 真机素材",
 )
 def test_real_ocr_capture_and_idempotency(practice_dir, tmp_path):
     """模型存在时真机跑 OCR → 入库 → 查询 → 幂等复核。"""
@@ -246,3 +248,129 @@ def test_real_ocr_capture_and_idempotency(practice_dir, tmp_path):
     assert store.stats()["total"] == 4
     assert len(store.list_passages(plate="苏C·LL866")) == 1
     assert len(store.list_passages(plate="鲁A88888")) == 1
+
+
+# ---------- 第 12 周续：定时巡检（PlateWatcher + Scheduler） ----------
+
+def _write_fake_image(path, value, size=(32, 48)):
+    import cv2
+    import numpy as np
+    h, w = size
+    data = cv2.imencode(".jpg", np.full((h, w, 3), value, np.uint8))[1]
+    assert data.tofile(str(path)) is None
+
+
+class _FakeOcrPipeline:
+    """离线假识别器：统计真正调用了多少次 OCR，验证增量巡检不重复推理。"""
+
+    def __init__(self, text="苏C·LL866", score=0.93):
+        self.calls = []
+        self.text = text
+        self.score = score
+
+    def run(self, bgr, min_text_score=0.0):
+        import plate_ocr_pipeline as pipeline_lib
+        self.calls.append(tuple(bgr.shape))
+        if not self.text:
+            return []
+        return [pipeline_lib.PlateOcrResult(self.text, self.score, 0.99, (0, 0, 1, 1), ())]
+
+
+def test_plate_watcher_incremental_and_state_persistence(tmp_path):
+    shots = tmp_path / "shots"
+    shots.mkdir()
+    a, b, c = shots / "a.jpg", shots / "b.jpg", shots / "c.jpg"
+    _write_fake_image(a, 100)
+    _write_fake_image(b, 120)
+    state = tmp_path / "watcher.json"
+    pipeline = _FakeOcrPipeline()
+    watcher = ledger.PlateWatcher(camera="东门", pipeline=pipeline, state_path=state)
+    store = bc.PassageStore(tmp_path / "ledger.db")
+
+    assert len(watcher.scan([shots], store)) == 2
+    assert store.stats()["total"] == 2
+    assert len(watcher.scan([shots], store)) == 0     # 无新图，不再跑 ONNX
+    assert len(pipeline.calls) == 2
+
+    _write_fake_image(c, 140)
+    assert len(watcher.scan([shots], store)) == 1     # 只识别新增的 c.jpg
+    assert len(pipeline.calls) == 3
+    _write_fake_image(a, 180, size=(40, 60))          # 文件内容变化 -> 重新识别
+    assert len(watcher.scan([shots], store)) == 1
+    assert len(pipeline.calls) == 4
+    assert store.stats()["total"] == 3                # 同幂等键更新，不重复记账
+
+    reloaded = ledger.PlateWatcher(camera="东门", state_path=state)
+    assert reloaded.pending([shots]) == []            # 状态落盘后重启不重扫
+    state.write_text("{broken", encoding="utf-8")
+    assert ledger.PlateWatcher(state_path=state).seen == {}  # 损坏状态安全降级
+
+
+def test_plate_watcher_marks_empty_recognition_as_seen(tmp_path):
+    shots = tmp_path / "shots"
+    shots.mkdir()
+    _write_fake_image(shots / "empty.jpg", 100)
+    pipeline = _FakeOcrPipeline(text="")
+    watcher = ledger.PlateWatcher(pipeline=pipeline)
+    store = bc.PassageStore(tmp_path / "ledger.db")
+    assert watcher.scan([shots], store) == []
+    assert watcher.scan([shots], store) == []
+    assert len(pipeline.calls) == 1                   # 空图不反复消耗推理
+
+
+def test_make_plate_watch_job_with_scheduler(tmp_path):
+    import bookctl_scheduler as sched
+    shots = tmp_path / "shots"
+    shots.mkdir()
+    _write_fake_image(shots / "1.jpg", 100)
+    _write_fake_image(shots / "2.jpg", 120)
+    store = bc.PassageStore(tmp_path / "ledger.db")
+    watcher = ledger.PlateWatcher(camera="北门", pipeline=_FakeOcrPipeline())
+    job = sched.make_plate_watch_job(str(shots), store=store, watcher=watcher)
+
+    clock = datetime(2026, 12, 24, 10, 0, 0)
+    s = sched.Scheduler(clock=lambda: clock)
+    s.add_job("plate-watch", sched.IntervalTrigger(5), job)
+    clock = datetime(2026, 12, 24, 10, 0, 5)
+    first = s.run_pending()
+    assert len(first) == 1 and first[0].ok and first[0].books == 2
+
+    clock = datetime(2026, 12, 24, 10, 0, 10)
+    assert s.run_pending()[0].books == 0
+    _write_fake_image(shots / "3.jpg", 140)
+    clock = datetime(2026, 12, 24, 10, 0, 15)
+    assert s.run_pending()[0].books == 1
+    assert store.stats()["total"] == 3
+    assert store.stats()["by_camera"] == {"北门": 3}
+
+
+def test_cli_watch_dir_rejects_offline(practice_dir):
+    proc = subprocess.run(
+        [sys.executable, str(practice_dir / "bookctl_scheduler.py"),
+         "--every", "1", "--watch-dir", "shots", "--offline"],
+        cwd=practice_dir, capture_output=True, text=True, timeout=15,
+    )
+    assert proc.returncode == 1
+    assert "--offline 与 --watch-dir" in proc.stderr
+
+
+_REAL_WATCH_READY = (
+    (bc.Path(__file__).parent.parent / "models" / "license_plate_detection_lpd_yunet_2023mar.onnx").exists()
+    and (bc.Path(__file__).parent.parent.parent / "Day21" / "car" / "img").is_dir()
+)
+
+
+@pytest.mark.skipif(not _REAL_WATCH_READY, reason="本地未下载 ONNX 模型或缺少 Day21 真机素材")
+def test_cli_watch_dir_end_to_end(practice_dir, tmp_path):
+    car_dir = practice_dir.parent / "Day21" / "car" / "img"
+    db, state = tmp_path / "watch.db", tmp_path / "watcher.json"
+    proc = subprocess.run(
+        [sys.executable, str(practice_dir / "bookctl_scheduler.py"),
+         "--every", "0.05", "--watch-dir", str(car_dir), "--camera", "东门",
+         "--db", str(db), "--watch-state", str(state), "--max-runs", "2",
+         "--log-level", "ERROR"],
+        cwd=practice_dir, capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert bc.PassageStore(db).stats()["total"] == 4
+    assert len(json.loads(state.read_text(encoding="utf-8"))) == 5

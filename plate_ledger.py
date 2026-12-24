@@ -9,6 +9,7 @@
 延迟导入 cv2 / plate_ocr_pipeline：只查台账（bookctl plate-list / stats）的
 用户无需安装 OpenCV 或下载 ONNX 模型。
 """
+import json
 import logging
 from datetime import datetime
 from pathlib import Path
@@ -90,3 +91,70 @@ def record_paths(inputs, store, camera="", min_text_score=0.3,
     if passages:
         store.upsert_many(passages)
     return passages
+
+
+class PlateWatcher:
+    """增量巡检卡口截图目录：只识别新文件或内容变过的文件。
+
+    状态以 `路径 -> (文件大小, mtime_ns)` 记录，默认仅在内存中；
+    传 `state_path` 可落盘为 JSON，巡检服务重启后也不必重扫历史图片。
+    未识别出车牌的图片同样记为已处理，避免空图每轮重复消耗 ONNX 推理。
+    进程重启后若状态丢失，台账的 (plate_no, camera, image_path) 幂等键仍保证不重复记账。
+    """
+
+    def __init__(self, camera="", min_text_score=0.3, pipeline=None, state_path=None):
+        self.camera = camera
+        self.min_text_score = min_text_score
+        self._pipeline = pipeline
+        self.state_path = Path(state_path) if state_path else None
+        self.seen = self._load_state()
+        self.last_scan = {"processed": 0, "recorded": 0}
+
+    def _load_state(self):
+        if self.state_path is None or not self.state_path.exists():
+            return {}
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+            return {k: (int(v[0]), int(v[1])) for k, v in raw.items()}
+        except (ValueError, OSError, KeyError, IndexError, TypeError) as exc:
+            LOGGER.warning("巡检状态文件损坏，忽略并重新开始: %s (%s)", self.state_path, exc)
+            return {}
+
+    def _save_state(self):
+        if self.state_path is not None:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            self.state_path.write_text(
+                json.dumps(self.seen, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def _signature(self, path):
+        st = path.stat()
+        return (st.st_size, st.st_mtime_ns)
+
+    def pending(self, inputs):
+        """返回本轮需要识别的图片列表（只读，不修改状态）。"""
+        return [path for path in iter_images(inputs)
+                if self.seen.get(str(path.resolve())) != self._signature(path)]
+
+    def scan(self, inputs, store):
+        """巡检并入库，返回本轮新增的 PlatePassage 列表。
+
+        状态在识别成功后才刷新；若本轮抛异常，文件留待下一轮重试。
+        """
+        todo = self.pending(inputs)
+        self.last_scan = {"processed": len(todo), "recorded": 0}
+        if not todo:
+            self._save_state()
+            return []
+        if self._pipeline is None:
+            import plate_ocr_pipeline
+            self._pipeline = plate_ocr_pipeline.PlateOcrPipeline()
+        passages = capture_paths(todo, camera=self.camera,
+                                 min_text_score=self.min_text_score,
+                                 pipeline=self._pipeline)
+        if passages:
+            store.upsert_many(passages)
+        for path in todo:
+            self.seen[str(path.resolve())] = self._signature(path)
+        self.last_scan["recorded"] = len(passages)
+        self._save_state()
+        return passages

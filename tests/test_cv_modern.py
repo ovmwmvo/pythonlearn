@@ -65,6 +65,8 @@ def test_blue_plate_mask_vectorized_matches_reference():
     assert np.array_equal(got, expected)
 
 
+@pytest.mark.skipif(not PLATE_SAMPLE.is_file(),
+                    reason="真实车牌素材来自仓库外的 Day21 教学目录，CI 不存在")
 def test_locate_plate_on_real_sample():
     assert PLATE_SAMPLE.is_file()
     result = cpl.locate_plate(str(PLATE_SAMPLE))
@@ -94,7 +96,10 @@ def test_order_quad_is_order_independent():
 
 
 def test_plate_cli_and_missing_image(tmp_path, capsys):
-    assert cpl.main(["--image", str(PLATE_SAMPLE), "--output-dir", str(tmp_path)]) == 0
+    import cv2
+    sample = tmp_path / "synthetic_plate.jpg"
+    assert cv2.imwrite(str(sample), make_blue_plate_image())
+    assert cpl.main(["--image", str(sample), "--output-dir", str(tmp_path)]) == 0
     assert "命中" in capsys.readouterr().out
     assert (tmp_path / "annotated.jpg").is_file()
     assert (tmp_path / "binary.jpg").is_file()
@@ -160,7 +165,11 @@ def test_detector_missing_model_and_compat_diagnosis():
         cfd.build_detector("unknown")
     if hasattr(cv2, "CascadeClassifier"):
         xml = ROOT / "Day09" / "haarcascade" / "haarcascade_frontalface_alt.xml"
-        assert not cfd.CascadeDetector(xml).cascade.empty()
+        if xml.is_file():
+            assert not cfd.CascadeDetector(xml).cascade.empty()
+        else:
+            with pytest.raises(RuntimeError, match="级联文件不存在"):
+                cfd.CascadeDetector(xml)
     else:
         with pytest.raises(RuntimeError, match="已移除"):
             cfd.CascadeDetector("anything.xml")

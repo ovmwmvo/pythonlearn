@@ -138,9 +138,13 @@ def test_cli_list_models():
 
 
 def test_cli_missing_model_diagnostic(tmp_path):
+    import cv2
+    import numpy as np
+    img = tmp_path / "dummy.jpg"
+    assert cv2.imencode(".jpg", np.zeros((32, 48, 3), np.uint8))[1].tofile(str(img)) is None
     proc = subprocess.run(
         [sys.executable, str(PRACTICE / "cv_onnx_detect.py"),
-         "--task", "face", "--image", str(DAY09 / "heying.jpg"),
+         "--task", "face", "--image", str(img),
          "--models-dir", str(tmp_path)],
         capture_output=True, text=True, timeout=15,
     )

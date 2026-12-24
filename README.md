@@ -29,7 +29,7 @@
 | `ppocr_ocr.py` | 第 11 周 PaddleOCR 现代版 | PP-OCRv4 DBNet 文本检测 + CTC 识别（`cv2.dnn` 推理，含 6625 类字符表对齐） |
 | `plate_ocr_pipeline.py` | 第 11 周检测+识别闭环 | LPD-YuNet 车牌四角点 → 透视拉正 → PP-OCRv4 识别，附 `--mode both` 通用 OCR 对照 |
 | `plate_ledger.py` | 第 12 周工程收口 | OCR → 通行台账桥接层：规范化车牌、批量目录识别、低分过滤、延迟导入 cv2 |
-| `tests/` | 全部练习 | pytest 测试套件，148 个用例 |
+| `tests/` | 全部练习 | pytest 测试套件，153 个用例 |
 
 ## 环境
 
@@ -293,6 +293,34 @@ MALL_DB_PASSWORD='<密码>' .venv/Scripts/python.exe practice/bookctl.py --backe
 真机验证：`Day21/car/img/` 5 张批量入库 4 条（噪声框「电」被 0.3 阈值过滤），
 重复执行仍为 4 条；`--plate "苏C·LL866"` 命中「苏C·LL866 (rec=0.933)」。
 
+### 第 12 周续：定时巡检卡口截图并自动入库
+
+`plate_ledger.PlateWatcher` 做增量巡检：用 `路径 -> (文件大小, mtime_ns)` 记住已处理截图，
+**只对新出现或内容变过的图片跑 ONNX**，避免每轮重复推理；未识别出车牌的图也记为已处理，
+防止空图持续烧 CPU。状态默认在内存中，传 `--watch-state` 可落盘 JSON，服务重启后也不重扫历史；
+即便状态丢失，台账的 `(plate_no, camera, image_path)` 幂等键仍保证不重复记账。
+
+`bookctl_scheduler.py` 新增 `--watch-dir` 切换到巡检模式（复用同一套 cron / 固定间隔触发器）：
+
+```bash
+# 每 60 秒巡检一次卡口目录，自动识别新截图并写入台账
+.venv/Scripts/python.exe practice/bookctl_scheduler.py \
+    --every 60 --watch-dir ./gate_shots --camera 东门 \
+    --db /tmp/ledger.db --watch-state /tmp/watcher.json
+
+# 工作日 8:00~18:00 每 5 分钟巡检一次；--dry-run 可先预览触发时刻
+.venv/Scripts/python.exe practice/bookctl_scheduler.py \
+    --cron "*/5 8-18 * * MON-FRI" --watch-dir ./gate_shots --camera 东门 \
+    --watch-state ./watcher.json --min-text-score 0.3
+
+# 短测 3 轮（首轮识别 5 张入库 4 条，后两轮 0 新图）
+.venv/Scripts/python.exe practice/bookctl_scheduler.py \
+    --every 0.05 --watch-dir Day21/car/img --camera 东门 \
+    --db /tmp/ledger.db --max-runs 3
+```
+
+`--offline` 与 `--watch-dir` 互斥；巡检结果直接用 `bookctl.py plate-list / plate-stats / plate-export` 查看。
+
 ## 测试
 
 ```bash
@@ -300,9 +328,9 @@ cd practice
 ../.venv/Scripts/python.exe -m pytest -v
 ```
 
-148 个用例，覆盖全部练习、`bookctl.py` 双后端与通行台账、HTTP API 与定时调度、Redis 代理池、
-OpenCV/ONNX 与 PaddleOCR 检测+识别闭环、博客适配版，**不依赖网络、MySQL/Redis 服务、
-GUI、摄像头或外部凭据**（ONNX 真机集成测试仅在 `models/*.onnx` 存在时运行，CI 自动跳过）：
+153 个用例，覆盖全部练习、`bookctl.py` 双后端与通行台账、HTTP API 与定时调度/巡检、
+Redis 代理池、OpenCV/ONNX 与 PaddleOCR 检测+识别闭环、博客适配版，**不依赖网络、MySQL/Redis 服务、
+GUI、摄像头、仓库外教学素材或外部凭据**（真机集成测试仅在本地有 ONNX 与样本图片时运行，CI 自动跳过）：
 
 | 测试文件 | 覆盖内容 | 隔离手段 |
 |---|---|---|
@@ -317,7 +345,7 @@ GUI、摄像头或外部凭据**（ONNX 真机集成测试仅在 `models/*.onnx`
 | `test_cv_modern.py` | uint8 溢出修复、向量化掩码、真车牌定位、四顶点排序、人脸接口/裁剪/图片与视频链路 | 合成图 + 临时 AVI + 假检测器 |
 | `test_cv_onnx_detect.py` | letterbox 比例、prior/anchor-free 解码、NMS 与置信度过滤、CLI；模型存在时跑 3 个真机检测 | 合成张量 + 真机模型（可选跳过） |
 | `test_ppocr_ocr.py` | 6625 字符表对齐、CTC greedy、四点排序与透视、蓝牌/黑牌闭环识别、CLI `--json`+`--output` | 合成张量 + 真机模型（可选跳过） |
-| `test_plate_ledger.py` | 车牌规范化、台账幂等与多次通行、过滤/排序白名单、MySQL 方言与 1142、OCR 桥接与 CLI、真机闭环入库 | 假 pipeline + 假 `PooledDB` + 真机模型（可选跳过） |
+| `test_plate_ledger.py` | 车牌规范化、台账幂等与多次通行、过滤/排序白名单、MySQL 方言与 1142、OCR 桥接、增量巡检状态与调度器集成、真机闭环与 CLI | 假 pipeline + 假 `PooledDB` + 合成图 + 真机模型（可选跳过） |
 | `test_bookctl_api.py` | 6 个 GET 路由、参数白名单/400、404/405、token 校验与幂等 `POST /crawl` | 临时端口 `127.0.0.1:0` + `urllib` |
 | `test_bookctl_scheduler.py` | cron 字段/OR 语义/不可能日期、间隔与不补拍、锁防重叠、异常隔离、CLI 端到端 | 注入假时钟 + `tmp_path` + 子进程 |
 | `test_day16_blog.py` | Django check、5 个页面、登录保护、3 组修复验证脚本 | 子进程（隔离 `DJANGO_SETTINGS_MODULE`） |
