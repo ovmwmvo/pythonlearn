@@ -26,7 +26,9 @@
 | `bookctl_api.py` | 第 8 周工程收口 | 纯标准库 `ThreadingHTTPServer` 把 `bookctl` 暴露成 REST 查询接口（含 token 保护） |
 | `bookctl_scheduler.py` | 第 9 周工程收口 | 纯标准库 cron / 固定间隔调度：`Trigger` 接口、`Scheduler` 时钟注入、不补拍、不重叠 |
 | `cv_onnx_detect.py` | 第 10 周现代 CV 方案 | 统一 `OnnxDetector` 接口 + OpenCV Zoo 三款 ONNX：YuNet 人脸 / LPD-YuNet 车牌 / YOLOX_s |
-| `tests/` | 全部练习 | pytest 测试套件，122 个用例 |
+| `ppocr_ocr.py` | 第 11 周 PaddleOCR 现代版 | PP-OCRv4 DBNet 文本检测 + CTC 识别（`cv2.dnn` 推理，含 6625 类字符表对齐） |
+| `plate_ocr_pipeline.py` | 第 11 周检测+识别闭环 | LPD-YuNet 车牌四角点 → 透视拉正 → PP-OCRv4 识别，附 `--mode both` 通用 OCR 对照 |
+| `tests/` | 全部练习 | pytest 测试套件，133 个用例 |
 
 ## 环境
 
@@ -219,6 +221,44 @@ Ultralytics `YOLO.predict()`）统一封装 **预处理 → ONNX 推理 → 解�
 两个值得记的坑：OpenCV 5.x 的 ONNX 引擎要求动态 H/W 维度（故用 `2026may` 版而非 `2023mar`）；
 OpenCV Zoo 导出的 YOLOX ONNX **已把 /255 与 mean/std 融合进图内**，再手动归一化会让最高分从 0.92 掉到 0.13。
 
+### 第 11 周：PaddleOCR 检测 + 识别闭环
+
+为什么没有 `pip install paddleocr`：Python 3.14 无官方 `paddlepaddle` wheel；paddleocr 3.x
+还会顺带装 `opencv-contrib-python 4.10` 与 `numpy 2.3`，覆盖本环境已验证的
+OpenCV 5.1 / NumPy 2.5。因此直接用 PaddleOCR 官方权重经 RapidOCR 导出的
+**PP-OCRv4 ONNX（Apache-2.0）**，用 `cv2.dnn` 跑通同样的两阶段流程：
+
+    DBNet 文本检测 → 四点透视拉正 → SVTR/CTC 文本识别
+
+只提交 26 KB 的字典 `models/ch_PP-OCR_keys_v1.txt`，15 MB 的 ONNX 仍不进 git，
+`--download` 一键拉取：
+
+```bash
+# 通用中英文文字检测 + 识别
+.venv/Scripts/python.exe practice/ppocr_ocr.py --download --image Day21/car/img/3.jpg --json
+
+# 车牌检测+识别闭环（LPD-YuNet → 拉正 → PP-OCRv4 rec）
+.venv/Scripts/python.exe practice/plate_ocr_pipeline.py --mode plate --download \
+    --image Day21/car/img/0.jpg --min-text-score 0.5 --output /tmp/plate_ocr.jpg
+
+# 与通用 DBNet 链路对照
+.venv/Scripts/python.exe practice/plate_ocr_pipeline.py --mode both --image Day21/car/img/3.jpg
+```
+
+真机对照（`Day21/car/img/`，识别分数均为 PP-OCRv4 rec 输出）：
+
+| 图片 | 车牌目视 | 专用检测 + rec 闭环 | 通用 DBNet + rec | 传统 HSV 方案 |
+|---|---|---|---|---|
+| `0.jpg` | 苏C·LL866 | **苏C·LL866 (0.934)** | 未识别 | 命中蓝牌 |
+| `3.jpg` | 黑E·99999 | **黑E99999 (0.924)** | 里E·9999 (0.802) | 命中蓝牌 |
+| `4.jpg` | 苏A-2396V | **苏A-2396V (0.873)** | 未识别 | 命中蓝牌 |
+| `5.jpg` | 鲁A88888（黑牌） | **鲁A88888 (0.998)** | 净Q99999 (0.515) | 漏检 |
+
+两个关键坑：**① rec 输出 6625 类而字典仅 6623 行**，实测 blank 在索引 0，字符表为
+`[""] + keys(6623) + [""]`，若直接用 keys 索引会整体错位把「黑E·99999」解成「霰懦：旺旺旺旺旺」；
+**② DBNet 四点排序**用 `x+y` 找 tl/br 后，剩下两点 x 较小的是 `bl`、较大的是 `tr`，
+写反会让透视拉正旋转 90° 而识别归零。
+
 ## 测试
 
 ```bash
@@ -226,9 +266,9 @@ cd practice
 ../.venv/Scripts/python.exe -m pytest -v
 ```
 
-122 个用例，覆盖全部练习、`bookctl.py` 双后端、HTTP API 与定时调度、Redis 代理池、
-OpenCV/ONNX 现代版与博客适配版，**不依赖网络、MySQL/Redis 服务、GUI、摄像头或外部凭据**
-（ONNX 真机集成测试仅在 `models/*.onnx` 存在时运行，CI 自动跳过）：
+133 个用例，覆盖全部练习、`bookctl.py` 双后端、HTTP API 与定时调度、Redis 代理池、
+OpenCV/ONNX 与 PaddleOCR 检测+识别闭环、博客适配版，**不依赖网络、MySQL/Redis 服务、
+GUI、摄像头或外部凭据**（ONNX 真机集成测试仅在 `models/*.onnx` 存在时运行，CI 自动跳过）：
 
 | 测试文件 | 覆盖内容 | 隔离手段 |
 |---|---|---|
@@ -242,6 +282,7 @@ OpenCV/ONNX 现代版与博客适配版，**不依赖网络、MySQL/Redis 服务
 | `test_redis_proxy_pool.py` | 连接池复用、环境变量凭据、现代 API（无 `hmset`）、ZSET 代理池、`bookctl` 回写 | 内存假 Redis 客户端（不提供 `hmset`） |
 | `test_cv_modern.py` | uint8 溢出修复、向量化掩码、真车牌定位、四顶点排序、人脸接口/裁剪/图片与视频链路 | 合成图 + 临时 AVI + 假检测器 |
 | `test_cv_onnx_detect.py` | letterbox 比例、prior/anchor-free 解码、NMS 与置信度过滤、CLI；模型存在时跑 3 个真机检测 | 合成张量 + 真机模型（可选跳过） |
+| `test_ppocr_ocr.py` | 6625 字符表对齐、CTC greedy、四点排序与透视、蓝牌/黑牌闭环识别、CLI `--json`+`--output` | 合成张量 + 真机模型（可选跳过） |
 | `test_bookctl_api.py` | 6 个 GET 路由、参数白名单/400、404/405、token 校验与幂等 `POST /crawl` | 临时端口 `127.0.0.1:0` + `urllib` |
 | `test_bookctl_scheduler.py` | cron 字段/OR 语义/不可能日期、间隔与不补拍、锁防重叠、异常隔离、CLI 端到端 | 注入假时钟 + `tmp_path` + 子进程 |
 | `test_day16_blog.py` | Django check、5 个页面、登录保护、3 组修复验证脚本 | 子进程（隔离 `DJANGO_SETTINGS_MODULE`） |
