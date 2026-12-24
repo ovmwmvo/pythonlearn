@@ -24,7 +24,8 @@
 | `cv_face_detect.py` | Day09 五份人脸/视频脚本 | 面向 `FaceDetector` 接口：YuNet ONNX + Haar 兼容层、边界安全裁剪、无头视频统计 |
 | `cv_plate_locator.py` | Day21 `car/car.py` | 向量化蓝牌掩码（修 uint8 溢出）、`np.intp`、四顶点排序与透视校正 |
 | `bookctl_api.py` | 第 8 周工程收口 | 纯标准库 `ThreadingHTTPServer` 把 `bookctl` 暴露成 REST 查询接口（含 token 保护） |
-| `tests/` | 全部练习 | pytest 测试套件，72 个用例 |
+| `bookctl_scheduler.py` | 第 9 周工程收口 | 纯标准库 cron / 固定间隔调度：`Trigger` 接口、`Scheduler` 时钟注入、不补拍、不重叠 |
+| `tests/` | 全部练习 | pytest 测试套件，107 个用例 |
 
 ## 环境
 
@@ -163,6 +164,31 @@ curl -H 'X-API-Key: local-secret' -H 'Content-Type: application/json' \
 
 同时给 `BookStore` / `MysqlBookStore` 补了统一签名的 `get_by_id()`，双后端查询能力对齐。
 
+### 第 9 周：bookctl 定时抓取调度
+
+`bookctl_scheduler.py`（纯标准库，零新依赖）用抽象 `Trigger` 接口 + `Scheduler` 把抓取变成定时任务，
+对照 Java Quartz `Trigger` / Spring `@Scheduled(cron=...)` / `@Scheduled(fixedDelay=...)`：
+
+| 触发方式 | 参数 | 语义 |
+|---|---|---|
+| 5 字段 cron | `--cron "分 时 日 月 周"` | 对齐整分钟；周日=0，也支持 `MON-FRI` / `JAN`；日与周同时非 `*` 时按 Vixie cron 的 OR 语义 |
+| 固定间隔 | `--every 秒` | 距上次**完成**时刻重新计时（fixedDelay），调度暂停期间不补跑历史任务 |
+
+共同保证：单进程 `threading.Lock` 防任务重叠；单次异常记录进运行历史，不杀死调度循环；
+`--dry-run` 预览未来 5 次触发；`--max-runs` 限定次数便于短测；`Scheduler(clock=...)` 可注入假时钟做离线测试。
+
+```bash
+# 预览 cron 触发时刻（不联网、不入库）
+.venv/Scripts/python.exe practice/bookctl_scheduler.py --cron "0 8 * * MON-FRI" --dry-run
+
+# 每 30 秒抓一次（离线样例演示用 --offline --max-runs 2）
+.venv/Scripts/python.exe practice/bookctl_scheduler.py --every 30 --pages 2 --limit 20
+.venv/Scripts/python.exe practice/bookctl_scheduler.py --every 0.05 --offline --db /tmp/s.db --max-runs 2
+
+# 工作日每天 8:00 定时抓取；Ctrl+C 优雅退出
+.venv/Scripts/python.exe practice/bookctl_scheduler.py --cron "0 8 * * MON-FRI" --backend mysql
+```
+
 ## 测试
 
 ```bash
@@ -170,8 +196,8 @@ cd practice
 ../.venv/Scripts/python.exe -m pytest -v
 ```
 
-72 个用例，覆盖全部练习、`bookctl.py` 双后端与 HTTP API、Redis 代理池、OpenCV 现代版与博客适配版，
-**不依赖网络、MySQL/Redis 服务、GUI、摄像头或外部凭据**：
+107 个用例，覆盖全部练习、`bookctl.py` 双后端、HTTP API 与定时调度、Redis 代理池、
+OpenCV 现代版与博客适配版，**不依赖网络、MySQL/Redis 服务、GUI、摄像头或外部凭据**：
 
 | 测试文件 | 覆盖内容 | 隔离手段 |
 |---|---|---|
@@ -185,6 +211,7 @@ cd practice
 | `test_redis_proxy_pool.py` | 连接池复用、环境变量凭据、现代 API（无 `hmset`）、ZSET 代理池、`bookctl` 回写 | 内存假 Redis 客户端（不提供 `hmset`） |
 | `test_cv_modern.py` | uint8 溢出修复、向量化掩码、真车牌定位、四顶点排序、人脸接口/裁剪/图片与视频链路 | 合成图 + 临时 AVI + 假检测器 |
 | `test_bookctl_api.py` | 6 个 GET 路由、参数白名单/400、404/405、token 校验与幂等 `POST /crawl` | 临时端口 `127.0.0.1:0` + `urllib` |
+| `test_bookctl_scheduler.py` | cron 字段/OR 语义/不可能日期、间隔与不补拍、锁防重叠、异常隔离、CLI 端到端 | 注入假时钟 + `tmp_path` + 子进程 |
 | `test_day16_blog.py` | Django check、5 个页面、登录保护、3 组修复验证脚本 | 子进程（隔离 `DJANGO_SETTINGS_MODULE`） |
 
 `pytest.ini` 里 `testpaths = tests`，避免误收集 `day16_blog/article/tests.py`。
