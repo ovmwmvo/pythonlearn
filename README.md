@@ -20,7 +20,8 @@
 | `day16_blog/` | Day16 `Open-ITBlog` | 适配 Django 6 并修完 3 组 bug 的可运行博客，含中间件对照与验证脚本 |
 | `bookctl.py` | 第 4/5 周综合练习 | 把爬虫、代理池、重试、logging、SQLite/MySQL 参数化入库串成完整 CLI 工具 |
 | `schema_mysql.sql` | 同上 | MySQL 建表脚本，供具备 CREATE 权限的账号手工执行 |
-| `tests/` | 全部练习 | pytest 测试套件，39 个用例 |
+| `redis_proxy_pool.py` | Day24 `Predis.py`/`redis.py`/`spider.py` | 现代 redis-py 对照：连接池单例、ZSET 代理池与失败摘除、废弃 `hmset` 替换 |
+| `tests/` | 全部练习 | pytest 测试套件，50 个用例 |
 
 ## 环境
 
@@ -53,7 +54,9 @@ MALL_DB_PASSWORD='<你的数据库密码>' .venv/Scripts/python.exe practice/cra
 不设置该变量时，离线闭环与模板演示仍可正常运行，MySQL 段会自动跳过。
 
 可选环境变量：`MALL_DB_HOST`、`MALL_DB_PORT`、`MALL_DB_USER`、`MALL_DB_NAME`、
-`PROXY_LIST`（逗号分隔的代理列表，供 `crawl_online.py` 与 `bookctl.py` 使用）。
+`PROXY_LIST`（逗号分隔的代理列表，供 `crawl_online.py` 与 `bookctl.py` 使用）、
+`MALL_REDIS_HOST` / `MALL_REDIS_PORT` / `MALL_REDIS_DB` / `MALL_REDIS_PASSWORD`、
+`BOOKCTL_PROXY_BACKEND`（`env` 或 `redis`）。
 
 ### 综合工具 `bookctl.py`
 
@@ -78,6 +81,31 @@ MySQL 后端会自动建 `books` 表；若账号无 CREATE 权限，可先用有
 `schema_mysql.sql`，再设 `BOOKCTL_MYSQL_SKIP_DDL=1` 跳过自动建表。连接参数来自
 `MALL_DB_HOST` / `MALL_DB_PORT` / `MALL_DB_USER` / `MALL_DB_PASSWORD` / `MALL_DB_NAME`。
 
+### 第 6 周：Day24 Redis 现代版对照
+
+`redis_proxy_pool.py` 把 `Day24` 三份过时代码重写成 redis-py 8.x 写法：去掉硬编码内网 IP
+与明文密码（改 `MALL_REDIS_*` 环境变量）、类属性 `_pool` 连接池单例复用、明确返回 client、
+用 `hset(mapping=...)` 替代已移除的 `hmset`，并用 **ZSET 存失败次数 + SET 存黑名单**
+实现可跨进程共享的代理池。对照 Java ≈ `LettuceConnectionFactory` + `ZSetOperations`。
+
+```bash
+.venv/Scripts/python.exe practice/redis_proxy_pool.py probe     # 探测本机 Redis
+.venv/Scripts/python.exe practice/redis_proxy_pool.py demo      # 5 种数据结构现代 API
+.venv/Scripts/python.exe practice/redis_proxy_pool.py add 1.2.3.4:8080,5.6.7.8:80
+.venv/Scripts/python.exe practice/redis_proxy_pool.py list
+.venv/Scripts/python.exe practice/redis_proxy_pool.py mark-failed 1.2.3.4:8080
+.venv/Scripts/python.exe practice/redis_proxy_pool.py restore 1.2.3.4:8080
+```
+
+代理池已接入 `bookctl.py`，抓取失败会把健康度回写 Redis：
+
+```bash
+.venv/Scripts/python.exe practice/bookctl.py crawl --proxy-backend redis --limit 10
+# 或 BOOKCTL_PROXY_BACKEND=redis
+```
+
+本机未启动 Redis 时 `probe` 会打印明确诊断并以退出码 1 结束；测试用内存假客户端离线覆盖。
+
 ## 测试
 
 ```bash
@@ -85,7 +113,7 @@ cd practice
 ../.venv/Scripts/python.exe -m pytest -v
 ```
 
-39 个用例，覆盖全部练习、`bookctl.py` 双后端与博客适配版，**不依赖网络、MySQL 密码或外部服务**：
+50 个用例，覆盖全部练习、`bookctl.py` 双后端、Redis 代理池与博客适配版，**不依赖网络、MySQL/Redis 服务或外部凭据**：
 
 | 测试文件 | 覆盖内容 | 隔离手段 |
 |---|---|---|
@@ -96,6 +124,7 @@ cd practice
 | `test_tpl_demo.py` | 模板继承、过滤器、URL 反向解析、`staticfiles` 报错 | 子进程（隔离 `settings.configure`） |
 | `test_bookctl.py` | `bookctl` 代理池、解析、重试、幂等入库、5 个子命令端到端 | `tmp_path` + monkeypatch |
 | `test_mysql_backend.py` | MySQL 后端方言 `%(name)s` / `ON DUPLICATE KEY`、ORDER BY 白名单、1142 权限诊断 | 假 `PooledDB` 离线验证 |
+| `test_redis_proxy_pool.py` | 连接池复用、环境变量凭据、现代 API（无 `hmset`）、ZSET 代理池、`bookctl` 回写 | 内存假 Redis 客户端（不提供 `hmset`） |
 | `test_day16_blog.py` | Django check、5 个页面、登录保护、3 组修复验证脚本 | 子进程（隔离 `DJANGO_SETTINGS_MODULE`） |
 
 `pytest.ini` 里 `testpaths = tests`，避免误收集 `day16_blog/article/tests.py`。

@@ -12,6 +12,7 @@
 | logging 分级输出 | 第 11 课 |
 | sqlite3 参数化占位符、DictCursor 风格 | 第 7/8 课 pool_fixed / crawl_to_db |
 | MySQL 连接池 + `%(name)s` 占位符 | 第 5 周：`pool_fixed.MyPymysqlPool` |
+| Redis ZSET 代理池 + 失败摘除回写 | 第 6 周：`redis_proxy_pool.RedisProxyPool` |
 | dataclass、if __name__ 保护 | 第 5/6/8 课 |
 
 用法示例：
@@ -40,6 +41,8 @@ from urllib.parse import urljoin
 import requests
 from bs4 import BeautifulSoup
 from pymysql.cursors import DictCursor
+
+from redis_proxy_pool import RedisProxyPool
 
 LOGGER = logging.getLogger("bookctl")
 BASE_URL = "http://books.toscrape.com/"
@@ -73,17 +76,33 @@ class Book:
 
 
 class ProxyPool:
-    """代理轮转与失败摘除；空池表示直连（对照 Day17 的 proxies 配置）。"""
+    """代理轮转与失败摘除；空池表示直连（对照 Day17 的 proxies 配置）。
 
-    def __init__(self, proxies=None):
+    第 6 周起支持从 Redis ZSET 加载（`from_redis`），失败时通过 `on_failed`
+    回调把健康度回写 Redis，实现多进程共享代理状态。
+    """
+
+    def __init__(self, proxies=None, on_failed=None):
         self._available = list(proxies or [])
         self._idx = 0
+        self.on_failed = on_failed
 
     @classmethod
     def load(cls, raw=None):
         text = raw if raw is not None else os.environ.get("PROXY_LIST", "")
         items = [p.strip() for p in text.split(",") if p.strip()]
         return cls(items)
+
+    @classmethod
+    def from_redis(cls, redis_pool, on_failed=False):
+        """从 RedisProxyPool 取健康代理。
+
+        `on_failed=False` 表示不回写；传 True 时用 redis_pool.mark_failed 回写，
+        也可直接传自定义回调函数。
+        """
+        items = [proxy for proxy, _ in redis_pool.all_proxies()]
+        callback = redis_pool.mark_failed if on_failed is True else on_failed
+        return cls(items, on_failed=callback)
 
     def __len__(self):
         return len(self._available)
@@ -99,6 +118,8 @@ class ProxyPool:
         if not proxies:
             return
         raw = proxies.get("http")
+        if self.on_failed is not None:
+            self.on_failed(raw)
         if raw in self._available:
             self._available.remove(raw)
             LOGGER.warning("剔除失效代理 %s（剩余 %d）", raw, len(self._available))
@@ -450,9 +471,17 @@ def cmd_crawl(args):
         books = BookCrawler.offline_books()
         LOGGER.info("离线样例模式：%d 本", len(books))
     else:
+        proxy_backend = args.proxy_backend or os.environ.get("BOOKCTL_PROXY_BACKEND", "env")
+        if proxy_backend not in ("env", "redis"):
+            raise ValueError(f"未知代理来源: {proxy_backend!r}（可选 env / redis）")
+        if proxy_backend == "redis":
+            redis_pool = RedisProxyPool.from_env()
+            proxy_pool = ProxyPool.from_redis(redis_pool, on_failed=True)
+        else:
+            proxy_pool = ProxyPool.load(args.proxy_list)
         crawler = BookCrawler(retries=args.retries, timeout=args.timeout,
-                              interval=args.interval, pool=ProxyPool.load(args.proxy_list))
-        LOGGER.info("代理池初始容量: %d", len(crawler.pool))
+                              interval=args.interval, pool=proxy_pool)
+        LOGGER.info("代理池初始容量: %d (来源: %s)", len(crawler.pool), proxy_backend)
         books = crawler.crawl(max_pages=args.pages, limit=args.limit)
         LOGGER.info("抓取统计: %s  失败URL: %d", crawler.stats, len(crawler.errors))
     n = store.upsert_many(books)
@@ -530,6 +559,8 @@ def build_parser():
     p_crawl.add_argument("--timeout", type=float, default=5)
     p_crawl.add_argument("--interval", type=float, default=0.2)
     p_crawl.add_argument("--proxy-list", default=None, help="逗号分隔的代理列表")
+    p_crawl.add_argument("--proxy-backend", default=None, choices=["env", "redis"],
+                         help="代理来源，默认读 BOOKCTL_PROXY_BACKEND，否则 env")
     p_crawl.add_argument("--clear", action="store_true", help="入库前清空旧数据")
     p_crawl.add_argument("--offline", action="store_true", help="使用内置样例，不联网")
     p_crawl.set_defaults(func=cmd_crawl)
