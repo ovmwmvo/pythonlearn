@@ -25,7 +25,8 @@
 | `cv_plate_locator.py` | Day21 `car/car.py` | 向量化蓝牌掩码（修 uint8 溢出）、`np.intp`、四顶点排序与透视校正 |
 | `bookctl_api.py` | 第 8 周工程收口 | 纯标准库 `ThreadingHTTPServer` 把 `bookctl` 暴露成 REST 查询接口（含 token 保护） |
 | `bookctl_scheduler.py` | 第 9 周工程收口 | 纯标准库 cron / 固定间隔调度：`Trigger` 接口、`Scheduler` 时钟注入、不补拍、不重叠 |
-| `tests/` | 全部练习 | pytest 测试套件，107 个用例 |
+| `cv_onnx_detect.py` | 第 10 周现代 CV 方案 | 统一 `OnnxDetector` 接口 + OpenCV Zoo 三款 ONNX：YuNet 人脸 / LPD-YuNet 车牌 / YOLOX_s |
+| `tests/` | 全部练习 | pytest 测试套件，122 个用例 |
 
 ## 环境
 
@@ -189,6 +190,35 @@ curl -H 'X-API-Key: local-secret' -H 'Content-Type: application/json' \
 .venv/Scripts/python.exe practice/bookctl_scheduler.py --cron "0 8 * * MON-FRI" --backend mysql
 ```
 
+### 第 10 周：ONNX 现代目标检测（人脸 / 车牌 / YOLO）
+
+Day09 的 Haar 级联在 OpenCV 5 已移除，Day21 的 HSV 蓝色阈值依赖颜色与光照。
+`cv_onnx_detect.py` 用一套 `OnnxDetector` 抽象接口（对照 Java `Detector` 接口 /
+Ultralytics `YOLO.predict()`）统一封装 **预处理 → ONNX 推理 → 解码/NMS → 绘制**，
+换场景只换模型，业务代码不动。模型下载自 OpenCV Zoo（Apache-2.0），
+放在 `practice/models/` 且**不进 git**（39 MB）：
+
+```bash
+.venv/Scripts/python.exe practice/cv_onnx_detect.py --list-models
+.venv/Scripts/python.exe practice/cv_onnx_detect.py --task face --download \
+    --image Day09/images/heying.jpg --output /tmp/face.jpg
+.venv/Scripts/python.exe practice/cv_onnx_detect.py --task plate --download \
+    --image Day21/car/img/3.jpg --json
+.venv/Scripts/python.exe practice/cv_onnx_detect.py --task yolo --download \
+    --image Day21/car/img/0.jpg --confidence 0.7 --label-filter car
+```
+
+| task | 模型 | 大小 | 真机实测（OpenCV 5.1 CPU） |
+|---|---|---|---|
+| `face` | YuNet 2026may（动态输入，适配 OpenCV 5.x） | 225 KB | `heying.jpg` 检出 5 张脸 + 5 关键点，**6.6 ms/张** |
+| `plate` | LPD-YuNet（中国车牌四角点） | 4.0 MB | `Day21/car/img/` 5 张命中 4 张（0/3/4/5），**68.9 ms/张** |
+| `yolo` | YOLOX_s（COCO 80 类，anchor-free） | 35 MB | `0.jpg` 0.7 阈值检出 3 辆车（最高 0.92），**109.4 ms/张** |
+
+与传统方案真机对照（同为 `Day21/car/img/` 5 张）：HSV 阈值 **11.3 ms/张命中 3 张**
+（0/3/4，漏黑牌 5 号与泛紫 1 号），LPD-YuNet 慢约 6× 但多命中黑牌、不依赖颜色。
+两个值得记的坑：OpenCV 5.x 的 ONNX 引擎要求动态 H/W 维度（故用 `2026may` 版而非 `2023mar`）；
+OpenCV Zoo 导出的 YOLOX ONNX **已把 /255 与 mean/std 融合进图内**，再手动归一化会让最高分从 0.92 掉到 0.13。
+
 ## 测试
 
 ```bash
@@ -196,8 +226,9 @@ cd practice
 ../.venv/Scripts/python.exe -m pytest -v
 ```
 
-107 个用例，覆盖全部练习、`bookctl.py` 双后端、HTTP API 与定时调度、Redis 代理池、
-OpenCV 现代版与博客适配版，**不依赖网络、MySQL/Redis 服务、GUI、摄像头或外部凭据**：
+122 个用例，覆盖全部练习、`bookctl.py` 双后端、HTTP API 与定时调度、Redis 代理池、
+OpenCV/ONNX 现代版与博客适配版，**不依赖网络、MySQL/Redis 服务、GUI、摄像头或外部凭据**
+（ONNX 真机集成测试仅在 `models/*.onnx` 存在时运行，CI 自动跳过）：
 
 | 测试文件 | 覆盖内容 | 隔离手段 |
 |---|---|---|
@@ -210,6 +241,7 @@ OpenCV 现代版与博客适配版，**不依赖网络、MySQL/Redis 服务、GU
 | `test_mysql_backend.py` | MySQL 后端方言 `%(name)s` / `ON DUPLICATE KEY`、ORDER BY 白名单、1142 权限诊断 | 假 `PooledDB` 离线验证 |
 | `test_redis_proxy_pool.py` | 连接池复用、环境变量凭据、现代 API（无 `hmset`）、ZSET 代理池、`bookctl` 回写 | 内存假 Redis 客户端（不提供 `hmset`） |
 | `test_cv_modern.py` | uint8 溢出修复、向量化掩码、真车牌定位、四顶点排序、人脸接口/裁剪/图片与视频链路 | 合成图 + 临时 AVI + 假检测器 |
+| `test_cv_onnx_detect.py` | letterbox 比例、prior/anchor-free 解码、NMS 与置信度过滤、CLI；模型存在时跑 3 个真机检测 | 合成张量 + 真机模型（可选跳过） |
 | `test_bookctl_api.py` | 6 个 GET 路由、参数白名单/400、404/405、token 校验与幂等 `POST /crawl` | 临时端口 `127.0.0.1:0` + `urllib` |
 | `test_bookctl_scheduler.py` | cron 字段/OR 语义/不可能日期、间隔与不补拍、锁防重叠、异常隔离、CLI 端到端 | 注入假时钟 + `tmp_path` + 子进程 |
 | `test_day16_blog.py` | Django check、5 个页面、登录保护、3 组修复验证脚本 | 子进程（隔离 `DJANGO_SETTINGS_MODULE`） |
