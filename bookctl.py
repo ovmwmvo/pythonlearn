@@ -518,9 +518,13 @@ class PassageStore:
                                   order="oldest", limit=500)
         return build_pair_stats(rows)
 
-    def trace_report(self, plate=None, camera=None, min_cameras=1):
+    def trace_report(self, plate=None, camera=None, min_cameras=1,
+                     camera_map=None, max_speed_kmh=180.0, min_speed_kmh=1.0,
+                     road_factor=1.3):
         rows = self.list_passages(plate=plate, order="oldest", limit=500)
-        return build_trace_report(rows, camera=camera, min_cameras=min_cameras)
+        return build_trace_report(rows, camera=camera, min_cameras=min_cameras,
+                                  camera_map=camera_map, max_speed_kmh=max_speed_kmh,
+                                  min_speed_kmh=min_speed_kmh, road_factor=road_factor)
 
     def clear(self):
         with self.connect() as conn:
@@ -643,9 +647,13 @@ class MysqlPassageStore:
                                   order="oldest", limit=500)
         return build_pair_stats(rows)
 
-    def trace_report(self, plate=None, camera=None, min_cameras=1):
+    def trace_report(self, plate=None, camera=None, min_cameras=1,
+                     camera_map=None, max_speed_kmh=180.0, min_speed_kmh=1.0,
+                     road_factor=1.3):
         rows = self.list_passages(plate=plate, order="oldest", limit=500)
-        return build_trace_report(rows, camera=camera, min_cameras=min_cameras)
+        return build_trace_report(rows, camera=camera, min_cameras=min_cameras,
+                                  camera_map=camera_map, max_speed_kmh=max_speed_kmh,
+                                  min_speed_kmh=min_speed_kmh, road_factor=road_factor)
 
     def clear(self):
         self._execute("DELETE FROM plate_passages")
@@ -856,8 +864,12 @@ def build_traces(rows, camera=None, min_cameras=1):
     return traces
 
 
-def build_trace_report(rows, camera=None, min_cameras=1):
-    """输出轨迹列表与汇总统计（跨卡口数、平均经过卡口数、热点卡口）。"""
+def build_trace_report(rows, camera=None, min_cameras=1, camera_map=None,
+                       max_speed_kmh=180.0, min_speed_kmh=1.0, road_factor=1.3):
+    """输出轨迹列表与汇总统计（跨卡口数、平均经过卡口数、热点卡口）。
+
+    传入 `camera_map` 时额外附带 `checks` 段，对相邻卡口做时空一致性校验。
+    """
     traces = build_traces(rows, camera=camera, min_cameras=min_cameras)
     by_camera = {}
     for t in traces:
@@ -865,7 +877,7 @@ def build_trace_report(rows, camera=None, min_cameras=1):
             label = cam or "(未标注)"
             by_camera[label] = by_camera.get(label, 0) + 1
     counts = [t.visited_cameras for t in traces]
-    return {
+    report = {
         "traces": [t.to_dict() for t in traces],
         "summary": {
             "total_traces": len(traces),
@@ -874,6 +886,110 @@ def build_trace_report(rows, camera=None, min_cameras=1):
             "max_cameras": max(counts, default=0),
             "by_camera": dict(sorted(by_camera.items(), key=lambda kv: (-kv[1], kv[0]))),
         },
+    }
+    if camera_map is not None:
+        report["checks"] = check_trace_plausibility(
+            traces, camera_map, max_speed_kmh=max_speed_kmh,
+            min_speed_kmh=min_speed_kmh, road_factor=road_factor)
+    return report
+
+
+def haversine_km(lat1, lon1, lat2, lon2):
+    """两点经纬度的大圆距离（km），用于没有精确路网距离时估算卡口间距。"""
+    import math
+    r = 6371.0088
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
+class CameraMap:
+    """卡口距离配置：优先精确路网距离 `distances`，否则按经纬度 Haversine × 绕行系数。
+
+    JSON 格式（教学示例见 `camera_distances.json`）：
+        {"distances": {"东门|西门": 3.5},
+         "cameras": {"东门": [31.23, 121.47], "西门": [31.24, 121.46]}}
+    """
+
+    def __init__(self, config=None, road_factor=1.3):
+        self.road_factor = float(road_factor)
+        if config is None:
+            self.distances, self.cameras = {}, {}
+        elif isinstance(config, (str, Path)):
+            data = json.loads(Path(config).read_text(encoding="utf-8"))
+            self.distances = dict(data.get("distances", {}))
+            self.cameras = dict(data.get("cameras", {}))
+        else:
+            self.distances = dict(config.get("distances", {}))
+            self.cameras = dict(config.get("cameras", {}))
+
+    def distance(self, a, b):
+        """返回 a→b 的估算距离（km）；两个卡口都无配置时返回 None。"""
+        key = f"{a}|{b}"
+        if key in self.distances:
+            return float(self.distances[key])
+        rev = f"{b}|{a}"
+        if rev in self.distances:
+            return float(self.distances[rev])
+        if a in self.cameras and b in self.cameras:
+            lat1, lon1 = self.cameras[a]
+            lat2, lon2 = self.cameras[b]
+            return round(haversine_km(lat1, lon1, lat2, lon2) * self.road_factor, 3)
+        return None
+
+
+def check_trace_plausibility(traces, camera_map, max_speed_kmh=180.0,
+                             min_speed_kmh=1.0, road_factor=1.3):
+    """校验轨迹中相邻卡口的「距离 / 耗时」是否物理可行。
+
+    检出 `teleport`（平均速度超上限，瞬移/套牌/识别错车嫌疑）、`too_slow`（低于下限）、
+    `bad_interval`（时间缺失或倒挂）、`unknown_segment`（未配置两卡口距离）。
+    """
+    if not isinstance(camera_map, CameraMap):
+        camera_map = CameraMap(camera_map, road_factor=road_factor)
+    anomalies, checked = [], 0
+    for t in traces:
+        nodes = t["nodes"] if isinstance(t, dict) else t.nodes
+        plate_no = t["plate_no"] if isinstance(t, dict) else t.plate_no
+        for prev, cur in zip(nodes, nodes[1:]):
+            a = prev["camera"] if isinstance(prev, dict) else prev.camera
+            b = cur["camera"] if isinstance(cur, dict) else cur.camera
+            gap = cur["gap_sec"] if isinstance(cur, dict) else cur.gap_sec
+            if a == b:
+                continue  # 同卡口重复抓拍不参与跨卡口速度校验
+            if gap is None or gap <= 0:
+                anomalies.append({"plate_no": plate_no, "from": a, "to": b,
+                                  "reason": "bad_interval", "gap_sec": gap})
+                continue
+            dist = camera_map.distance(a, b)
+            if dist is None:
+                anomalies.append({"plate_no": plate_no, "from": a, "to": b,
+                                  "reason": "unknown_segment", "gap_sec": gap})
+                continue
+            checked += 1
+            speed = round(dist / (gap / 3600.0), 2)
+            reason = None
+            if speed > max_speed_kmh:
+                reason = "teleport"
+            elif speed < min_speed_kmh:
+                reason = "too_slow"
+            if reason:
+                anomalies.append({
+                    "plate_no": plate_no, "from": a, "to": b,
+                    "reason": reason, "gap_sec": gap,
+                    "distance_km": dist, "speed_kmh": speed,
+                })
+    reasons = {}
+    for x in anomalies:
+        reasons[x["reason"]] = reasons.get(x["reason"], 0) + 1
+    return {
+        "checked_segments": checked,
+        "max_speed_kmh": max_speed_kmh,
+        "min_speed_kmh": min_speed_kmh,
+        "anomalies": anomalies,
+        "by_reason": reasons,
     }
 
 
@@ -1186,9 +1302,21 @@ def cmd_plate_pairs(args):
 
 def cmd_plate_trace(args):
     """多卡口轨迹追踪：按时间顺序串起同一车牌经过的全部卡口。"""
+    camera_map = None
+    if args.check:
+        path = args.distances
+        if path is None:
+            default = Path(__file__).parent / "camera_distances.json"
+            path = default if default.is_file() else None
+        if path is None:
+            raise ValueError("启用 --check 需提供 --distances <卡口距离 JSON>，"
+                             "或放置默认的 camera_distances.json")
+        camera_map = CameraMap(path, road_factor=args.road_factor)
     result = open_passage_store(args.backend, args.db).trace_report(
         plate=normalize_plate(args.plate) if args.plate else None,
         camera=args.camera, min_cameras=args.min_cameras,
+        camera_map=camera_map, max_speed_kmh=args.max_speed,
+        min_speed_kmh=args.min_speed, road_factor=args.road_factor,
     )
     json_text = json.dumps(result, ensure_ascii=False, indent=2)
     if args.format == "json":
@@ -1207,6 +1335,14 @@ def cmd_plate_trace(args):
               f"平均卡口数: {s['avg_cameras']}  最多: {s['max_cameras']}")
         if s["by_camera"]:
             print("卡口出现次数: " + ", ".join(f"{k} {v}" for k, v in s["by_camera"].items()))
+        if "checks" in result:
+            c = result["checks"]
+            print(f"时空校验: 检查 {c['checked_segments']} 段  异常 {len(c['anomalies'])} 处 "
+                  f"(速度阈值 {c['min_speed_kmh']}~{c['max_speed_kmh']} km/h)")
+            for a in c["anomalies"]:
+                extra = (f" {a['distance_km']}km / {a['gap_sec']}s = {a['speed_kmh']}km/h"
+                         if "speed_kmh" in a else "")
+                print(f"  [{a['reason']}] {a['plate_no']} {a['from']} -> {a['to']}{extra}")
     if args.output:
         Path(args.output).write_text(json_text, encoding="utf-8")
         print(f"已保存 JSON -> {args.output}")
@@ -1290,6 +1426,16 @@ def build_parser():
                          help="至少经过几个不同卡口才输出（默认 1）")
     p_trace.add_argument("--format", default="table", choices=["table", "json"])
     p_trace.add_argument("--output", default=None, help="将 JSON 结果保存到文件")
+    p_trace.add_argument("--check", action="store_true",
+                         help="启用时空一致性校验（距离/耗时 → 速度，识别瞬移）")
+    p_trace.add_argument("--distances", default=None,
+                         help="卡口距离 JSON；启用 --check 时默认加载 camera_distances.json")
+    p_trace.add_argument("--max-speed", type=float, default=180.0,
+                         help="速度上限 km/h，超过判为 teleport（默认 180）")
+    p_trace.add_argument("--min-speed", type=float, default=1.0,
+                         help="速度下限 km/h，低于判为 too_slow（默认 1）")
+    p_trace.add_argument("--road-factor", type=float, default=1.3,
+                         help="经纬度直线距离绕行系数（默认 1.3）")
     p_trace.set_defaults(func=cmd_plate_trace)
 
     p_pexport = sub.add_parser("plate-export", help="导出通行台账 JSON / CSV")
