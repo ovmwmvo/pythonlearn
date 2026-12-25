@@ -364,6 +364,7 @@ CREATE TABLE IF NOT EXISTS plate_passages (
     image_path    TEXT NOT NULL DEFAULT '',
     passed_at     TEXT NOT NULL,
     source        TEXT NOT NULL DEFAULT 'ocr',
+    direction     TEXT NOT NULL DEFAULT '',
     UNIQUE(plate_no, camera, image_path)
 );
 """
@@ -384,6 +385,7 @@ CREATE TABLE IF NOT EXISTS plate_passages (
     image_path    VARCHAR(500) NOT NULL DEFAULT '',
     passed_at     VARCHAR(32) NOT NULL,
     source        VARCHAR(32) NOT NULL DEFAULT 'ocr',
+    direction     VARCHAR(8) NOT NULL DEFAULT '',
     UNIQUE KEY uk_passage (plate_no, camera, image_path),
     KEY idx_passages_plate (plate_no),
     KEY idx_passages_time (passed_at)
@@ -424,6 +426,7 @@ class PlatePassage:
     image_path: str = ""
     passed_at: str = ""
     source: str = "ocr"
+    direction: str = ""       # 'in' / 'out' / ''（空则由配对算法按时间交替推断）
 
     def to_dict(self):
         return asdict(self)
@@ -437,6 +440,10 @@ class PassageStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as conn:
             conn.executescript(PASSAGE_SCHEMA + PASSAGE_INDEXES)
+            # 兼容旧版台账：缺 direction 列时在线补列，不丢历史数据
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(plate_passages)")}
+            if "direction" not in cols:
+                conn.execute("ALTER TABLE plate_passages ADD COLUMN direction TEXT NOT NULL DEFAULT ''")
 
     def connect(self):
         conn = sqlite3.connect(self.path)
@@ -447,20 +454,22 @@ class PassageStore:
         sql = """
             INSERT INTO plate_passages
                 (plate_no, plate_display, rec_score, det_score,
-                 camera, image_path, passed_at, source)
+                 camera, image_path, passed_at, source, direction)
             VALUES (:plate_no, :plate_display, :rec_score, :det_score,
-                    :camera, :image_path, :passed_at, :source)
+                    :camera, :image_path, :passed_at, :source, :direction)
             ON CONFLICT(plate_no, camera, image_path) DO UPDATE SET
                 plate_display=excluded.plate_display,
                 rec_score=excluded.rec_score,
-                det_score=excluded.det_score
+                det_score=excluded.det_score,
+                direction=excluded.direction
         """
         payload = [p.to_dict() for p in passages]
         with self.connect() as conn:
             conn.executemany(sql, payload)
         return len(payload)
 
-    def list_passages(self, plate=None, camera=None, order="newest", limit=100):
+    def list_passages(self, plate=None, camera=None, direction=None,
+                      order="newest", limit=100):
         where, params = [], {}
         if plate:
             where.append("(plate_no LIKE :plate OR plate_display LIKE :plate)")
@@ -468,6 +477,9 @@ class PassageStore:
         if camera:
             where.append("camera LIKE :camera")
             params["camera"] = f"%{camera.strip()}%"
+        if direction:
+            where.append("direction = :direction")
+            params["direction"] = direction
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         sql = (f"SELECT * FROM plate_passages{clause} "
                f"ORDER BY {PASSAGE_ORDER.get(order, PASSAGE_ORDER['newest'])} LIMIT :limit")
@@ -497,6 +509,11 @@ class PassageStore:
             "by_plate": {r["plate_no"]: r["n"] for r in by_plate},
             "by_camera": {r["camera"]: r["n"] for r in by_camera},
         }
+
+    def pair_stats(self, plate=None, camera=None, direction=None):
+        rows = self.list_passages(plate=plate, camera=camera, direction=direction,
+                                  order="oldest", limit=500)
+        return build_pair_stats(rows)
 
     def clear(self):
         with self.connect() as conn:
@@ -537,32 +554,42 @@ class MysqlPassageStore:
     def _ensure_schema(self):
         try:
             self._execute(MYSQL_PASSAGE_SCHEMA)
+            cols = self._execute("SHOW COLUMNS FROM plate_passages LIKE 'direction'", fetch="all")
+            if not cols:
+                self._execute(
+                    "ALTER TABLE plate_passages "
+                    "ADD COLUMN direction VARCHAR(8) NOT NULL DEFAULT ''")
         except Exception as e:
-            if getattr(e, "args", ()) and e.args[0] == 1142:
+            code = getattr(e, "args", ()) and e.args[0]
+            if code == 1142:
                 raise RuntimeError(
-                    "当前 MySQL 账号无 CREATE 权限，无法自动建 plate_passages 表。"
+                    "当前 MySQL 账号无 CREATE/ALTER 权限，无法自动建或升级 plate_passages 表。"
                     "请用有权限的账号执行 schema_mysql.sql，或设置 BOOKCTL_MYSQL_SKIP_DDL=1 跳过建表。"
                 ) from e
+            if code == 1060:      # 并发建列时另一连接已加，忽略
+                return
             raise
 
     def upsert_many(self, passages):
         sql = """
             INSERT INTO plate_passages
                 (plate_no, plate_display, rec_score, det_score,
-                 camera, image_path, passed_at, source)
+                 camera, image_path, passed_at, source, direction)
             VALUES (%(plate_no)s, %(plate_display)s, %(rec_score)s, %(det_score)s,
-                    %(camera)s, %(image_path)s, %(passed_at)s, %(source)s)
+                    %(camera)s, %(image_path)s, %(passed_at)s, %(source)s, %(direction)s)
             ON DUPLICATE KEY UPDATE
                 plate_display=VALUES(plate_display),
                 rec_score=VALUES(rec_score),
-                det_score=VALUES(det_score)
+                det_score=VALUES(det_score),
+                direction=VALUES(direction)
         """
         payload = [p.to_dict() for p in passages]
         if payload:
             self._execute(sql, payload, many=True)
         return len(payload)
 
-    def list_passages(self, plate=None, camera=None, order="newest", limit=100):
+    def list_passages(self, plate=None, camera=None, direction=None,
+                      order="newest", limit=100):
         where, params = [], {}
         if plate:
             where.append("(plate_no LIKE %(plate)s OR plate_display LIKE %(plate)s)")
@@ -570,6 +597,9 @@ class MysqlPassageStore:
         if camera:
             where.append("camera LIKE %(camera)s")
             params["camera"] = f"%{camera.strip()}%"
+        if direction:
+            where.append("direction = %(direction)s")
+            params["direction"] = direction
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         sql = (f"SELECT * FROM plate_passages{clause} "
                f"ORDER BY {PASSAGE_ORDER.get(order, PASSAGE_ORDER['newest'])} LIMIT %(limit)s")
@@ -601,6 +631,11 @@ class MysqlPassageStore:
             "by_camera": {r["camera"]: r["n"] for r in by_camera},
         }
 
+    def pair_stats(self, plate=None, camera=None, direction=None):
+        rows = self.list_passages(plate=plate, camera=camera, direction=direction,
+                                  order="oldest", limit=500)
+        return build_pair_stats(rows)
+
     def clear(self):
         self._execute("DELETE FROM plate_passages")
 
@@ -613,6 +648,117 @@ def open_passage_store(backend=None, db=None, mysql_pool=None):
     if backend == "mysql":
         return MysqlPassageStore(pool=mysql_pool)
     raise ValueError(f"未知后端: {backend}（可选 sqlite / mysql）")
+
+
+# ---- 出入场配对统计（第 13 周：纯函数，SQLite / MySQL 共用） ----
+
+@dataclass
+class PassagePair:
+    """一条完整的「入场 → 出场」通行记录。"""
+    plate_no: str
+    plate_display: str
+    camera: str
+    entry_id: int
+    exit_id: int
+    entry_at: str
+    exit_at: str
+    duration_sec: float
+
+    def to_dict(self):
+        return asdict(self)
+
+
+def _parse_timestamp(value):
+    try:
+        return datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def pair_passages(rows):
+    """把同一车牌的通行记录配成 入场→出场 对，返回 (pairs, unmatched)。
+
+    每条记录的有效方向判定：
+    - 显式 `direction='in'/'out'` 优先（由 `plate-capture --direction` 指定）；
+    - 否则按该车牌按时间排序后的序号交替：0/2/4… 入场，1/3/5… 出场（兼容旧台账）。
+    再用栈配对：in 压栈，out 与最近的 in 匹配。栈空 → `orphan_exit`；
+    出场早于入场 → `time_reversed`；结束时栈内剩余 → `still_inside`（当前在场）。
+    """
+    groups = {}
+    for row in rows:
+        r = dict(row)
+        groups.setdefault(r.get("plate_no", ""), []).append(r)
+
+    pairs, unmatched = [], []
+    for plate_no, items in groups.items():
+        items.sort(key=lambda r: (r.get("passed_at") or "", r.get("id") or 0))
+        stack = []
+        for idx, r in enumerate(items):
+            direction = (r.get("direction") or "").strip().lower()
+            if direction not in ("in", "out"):
+                direction = "in" if idx % 2 == 0 else "out"
+            if direction == "in":
+                stack.append(r)
+                continue
+            if not stack:
+                unmatched.append({
+                    "reason": "orphan_exit", "plate_no": plate_no,
+                    "plate_display": r.get("plate_display", ""),
+                    "passed_at": r.get("passed_at"), "id": r.get("id"),
+                })
+                continue
+            entry = stack.pop()
+            t_in, t_out = _parse_timestamp(entry.get("passed_at")), _parse_timestamp(r.get("passed_at"))
+            if t_in is None or t_out is None or t_out < t_in:
+                unmatched.append({
+                    "reason": "time_reversed" if (t_in and t_out) else "bad_timestamp",
+                    "plate_no": plate_no,
+                    "plate_display": r.get("plate_display", ""),
+                    "entry_at": entry.get("passed_at"), "exit_at": r.get("passed_at"),
+                    "entry_id": entry.get("id"), "exit_id": r.get("id"),
+                })
+                continue
+            pairs.append(PassagePair(
+                plate_no=plate_no,
+                plate_display=r.get("plate_display") or entry.get("plate_display", ""),
+                camera=r.get("camera") or entry.get("camera", ""),
+                entry_id=entry.get("id"), exit_id=r.get("id"),
+                entry_at=entry.get("passed_at"), exit_at=r.get("passed_at"),
+                duration_sec=round((t_out - t_in).total_seconds(), 1),
+            ))
+        for entry in stack:
+            unmatched.append({
+                "reason": "still_inside", "plate_no": plate_no,
+                "plate_display": entry.get("plate_display", ""),
+                "passed_at": entry.get("passed_at"), "id": entry.get("id"),
+            })
+    pairs.sort(key=lambda p: (p.entry_at, p.entry_id or 0))
+    return pairs, unmatched
+
+
+def build_pair_stats(rows):
+    """汇总配对结果：完整通行数、停留时长、在场车牌与异常记录。"""
+    pairs, unmatched = pair_passages(rows)
+    durations = [p.duration_sec for p in pairs]
+    reasons = {}
+    for u in unmatched:
+        reasons[u["reason"]] = reasons.get(u["reason"], 0) + 1
+    by_plate = {}
+    for p in pairs:
+        by_plate[p.plate_no] = by_plate.get(p.plate_no, 0) + 1
+    return {
+        "pairs": [p.to_dict() for p in pairs],
+        "unmatched": unmatched,
+        "summary": {
+            "completed": len(pairs),
+            "still_inside": reasons.get("still_inside", 0),
+            "orphan_exit": reasons.get("orphan_exit", 0),
+            "anomalies": reasons.get("time_reversed", 0) + reasons.get("bad_timestamp", 0),
+            "avg_duration_sec": round(sum(durations) / len(durations), 1) if durations else None,
+            "max_duration_sec": max(durations) if durations else None,
+            "by_plate": by_plate,
+        },
+    }
 
 
 class BookCrawler:
@@ -832,10 +978,11 @@ def cmd_plate_capture(args):
         raise ValueError("请提供 --image 或 --dir")
     store = open_passage_store(args.backend, args.db)
     records = record_paths(inputs, store, camera=args.camera or "",
-                           min_text_score=args.min_text_score)
+                           min_text_score=args.min_text_score,
+                           direction=args.direction or "")
     for r in records:
         print(f"{r.passed_at}  {r.camera or '-':<10}  {r.plate_display:<10} "
-              f"rec={r.rec_score:.3f} det={r.det_score:.3f}")
+              f"{r.direction or 'auto':<4} rec={r.rec_score:.3f} det={r.det_score:.3f}")
     print(f"完成：{len(records)} 条通行记录 -> {getattr(store, 'path', 'MySQL')}")
     return 0
 
@@ -843,11 +990,13 @@ def cmd_plate_capture(args):
 def cmd_plate_list(args):
     rows = open_passage_store(args.backend, args.db).list_passages(
         plate=normalize_plate(args.plate) if args.plate else None,
-        camera=args.camera, order=args.order, limit=args.limit,
+        camera=args.camera, direction=args.direction or None,
+        order=args.order, limit=args.limit,
     )
     for r in rows:
         print(f"{r['id']:>3}  {r['passed_at']}  {r['camera'] or '-':<10}  "
-              f"{r['plate_display']:<10} rec={r['rec_score']:.3f} det={r['det_score']:.3f}")
+              f"{r['plate_display']:<10} {r.get('direction') or 'auto':<4} "
+              f"rec={r['rec_score']:.3f} det={r['det_score']:.3f}")
     print(f"共 {len(rows)} 条")
     return 0
 
@@ -876,7 +1025,7 @@ def cmd_plate_export(args):
         buf = io.StringIO()
         fieldnames = list(rows[0].keys()) if rows else [
             "id", "plate_no", "plate_display", "rec_score", "det_score",
-            "camera", "image_path", "passed_at", "source",
+            "camera", "image_path", "passed_at", "source", "direction",
         ]
         writer = csv.DictWriter(buf, fieldnames=fieldnames)
         writer.writeheader()
@@ -887,6 +1036,35 @@ def cmd_plate_export(args):
         print(f"已导出 {len(rows)} 条 -> {args.output}")
     else:
         print(text)
+    return 0
+
+
+def cmd_plate_pairs(args):
+    """出入场配对统计：完整通行对、停留时长、当前在场车牌与异常。"""
+    result = open_passage_store(args.backend, args.db).pair_stats(
+        plate=normalize_plate(args.plate) if args.plate else None,
+        camera=args.camera, direction=args.direction or None,
+    )
+    json_text = json.dumps(result, ensure_ascii=False, indent=2)
+    if args.format == "json":
+        print(json_text)
+    else:
+        for p in result["pairs"]:
+            print(f"{p['plate_display']:<10} {p['entry_at']} -> {p['exit_at']}  "
+                  f"停留 {p['duration_sec']:>7.1f}s  {p['camera'] or '-'}")
+        s = result["summary"]
+        print(f"完整通行: {s['completed']} 对  平均停留: {s['avg_duration_sec']}s  "
+              f"最长: {s['max_duration_sec']}s")
+        if s["still_inside"] or s["orphan_exit"] or s["anomalies"]:
+            print(f"未配对/异常: 在场 {s['still_inside']}  孤立出场 {s['orphan_exit']}  "
+                  f"异常 {s['anomalies']}")
+        inside = [u["plate_no"] for u in result["unmatched"]
+                  if u["reason"] == "still_inside"]
+        if inside:
+            print("当前在场: " + ", ".join(inside))
+    if args.output:
+        Path(args.output).write_text(json_text, encoding="utf-8")
+        print(f"已保存 JSON -> {args.output}")
     return 0
 
 
@@ -935,18 +1113,29 @@ def build_parser():
     p_capture.add_argument("--image", default=None, help="单张图片路径")
     p_capture.add_argument("--dir", default=None, help="批量识别整个目录")
     p_capture.add_argument("--camera", default="", help="卡口/位置名称")
+    p_capture.add_argument("--direction", default="", choices=["in", "out"],
+                           help="入场/出场方向；不填则由配对统计按时间交替推断")
     p_capture.add_argument("--min-text-score", type=float, default=0.3)
     p_capture.set_defaults(func=cmd_plate_capture)
 
     p_plist = sub.add_parser("plate-list", help="查询通行台账")
     p_plist.add_argument("--plate", default=None, help="按车牌号模糊检索（忽略分隔符）")
     p_plist.add_argument("--camera", default=None)
+    p_plist.add_argument("--direction", default=None, choices=["in", "out"])
     p_plist.add_argument("--order", default="newest",
                          choices=["newest", "oldest", "plate"])
     p_plist.add_argument("--limit", type=int, default=100)
     p_plist.set_defaults(func=cmd_plate_list)
 
     sub.add_parser("plate-stats", help="通行台账统计").set_defaults(func=cmd_plate_stats)
+
+    p_pairs = sub.add_parser("plate-pairs", help="出入场配对与停留时长统计")
+    p_pairs.add_argument("--plate", default=None, help="按车牌号模糊检索（忽略分隔符）")
+    p_pairs.add_argument("--camera", default=None)
+    p_pairs.add_argument("--direction", default=None, choices=["in", "out"])
+    p_pairs.add_argument("--format", default="table", choices=["table", "json"])
+    p_pairs.add_argument("--output", default=None, help="将 JSON 结果保存到文件")
+    p_pairs.set_defaults(func=cmd_plate_pairs)
 
     p_pexport = sub.add_parser("plate-export", help="导出通行台账 JSON / CSV")
     p_pexport.add_argument("--format", default="json", choices=["json", "csv"])

@@ -29,7 +29,7 @@
 | `ppocr_ocr.py` | 第 11 周 PaddleOCR 现代版 | PP-OCRv4 DBNet 文本检测 + CTC 识别（`cv2.dnn` 推理，含 6625 类字符表对齐） |
 | `plate_ocr_pipeline.py` | 第 11 周检测+识别闭环 | LPD-YuNet 车牌四角点 → 透视拉正 → PP-OCRv4 识别，附 `--mode both` 通用 OCR 对照 |
 | `plate_ledger.py` | 第 12 周工程收口 | OCR → 通行台账桥接层：规范化车牌、批量目录识别、低分过滤、延迟导入 cv2 |
-| `tests/` | 全部练习 | pytest 测试套件，153 个用例 |
+| `tests/` | 全部练习 | pytest 测试套件，163 个用例 |
 
 ## 环境
 
@@ -321,6 +321,37 @@ MALL_DB_PASSWORD='<密码>' .venv/Scripts/python.exe practice/bookctl.py --backe
 
 `--offline` 与 `--watch-dir` 互斥；巡检结果直接用 `bookctl.py plate-list / plate-stats / plate-export` 查看。
 
+### 第 13 周：出入场配对与停留时长统计
+
+台账新增 `direction` 字段（`in` / `out` / 空），SQLite 与 MySQL 都会在打开旧库时自动补列，
+历史记录不丢。`plate-capture` / 定时巡检 / `plate-list` 均支持 `--direction in|out`；
+新命令 `plate-pairs` 把记录配成「入场 → 出场」对并统计停留时长：
+
+- 显式 `direction` 优先，按栈配对（一次 `out` 与最近的 `in` 匹配）；
+- 未标方向的旧记录按该车牌时间顺序奇偶交替（0/2/4… 入场，1/3/5… 出场），完全兼容旧台账；
+- 未配对记录区分 `still_inside`（当前在场）、`orphan_exit`（无入场记录的出场）、
+  `time_reversed` / `bad_timestamp`（异常），不会算出负停留时长。
+
+```bash
+# 入场 / 出场分别标注方向（同一张图换成不同路径即视为不同照片）
+.venv/Scripts/python.exe practice/bookctl.py --db /tmp/ledger.db plate-capture \
+    --image /tmp/gate_in.jpg --camera 东门 --direction in
+.venv/Scripts/python.exe practice/bookctl.py --db /tmp/ledger.db plate-capture \
+    --image /tmp/gate_out.jpg --camera 东门 --direction out
+
+# 查看配对明细、停留时长、当前在场车牌
+.venv/Scripts/python.exe practice/bookctl.py --db /tmp/ledger.db plate-pairs
+.venv/Scripts/python.exe practice/bookctl.py --db /tmp/ledger.db plate-pairs \
+    --camera 东门 --format json --output /tmp/pairs.json
+
+# 定时巡检也可统一标注方向（例如入口卡口）
+.venv/Scripts/python.exe practice/bookctl_scheduler.py \
+    --every 60 --watch-dir ./gate_in --camera 东门 --direction in --watch-state ./in.json
+```
+
+真机验证：`Day21/car/img/0.jpg` 复制成入场/出场两张，OCR 均识别「苏C·LL866 (0.933)」，
+`plate-pairs` 输出 1 对完整通行与停留时长；`--format json` 给出 `pairs` / `unmatched` / `summary` 三段结构。
+
 ## 测试
 
 ```bash
@@ -328,7 +359,7 @@ cd practice
 ../.venv/Scripts/python.exe -m pytest -v
 ```
 
-153 个用例，覆盖全部练习、`bookctl.py` 双后端与通行台账、HTTP API 与定时调度/巡检、
+163 个用例，覆盖全部练习、`bookctl.py` 双后端与通行台账/出入场配对、HTTP API 与定时调度/巡检、
 Redis 代理池、OpenCV/ONNX 与 PaddleOCR 检测+识别闭环、博客适配版，**不依赖网络、MySQL/Redis 服务、
 GUI、摄像头、仓库外教学素材或外部凭据**（真机集成测试仅在本地有 ONNX 与样本图片时运行，CI 自动跳过）：
 
@@ -346,6 +377,7 @@ GUI、摄像头、仓库外教学素材或外部凭据**（真机集成测试仅
 | `test_cv_onnx_detect.py` | letterbox 比例、prior/anchor-free 解码、NMS 与置信度过滤、CLI；模型存在时跑 3 个真机检测 | 合成张量 + 真机模型（可选跳过） |
 | `test_ppocr_ocr.py` | 6625 字符表对齐、CTC greedy、四点排序与透视、蓝牌/黑牌闭环识别、CLI `--json`+`--output` | 合成张量 + 真机模型（可选跳过） |
 | `test_plate_ledger.py` | 车牌规范化、台账幂等与多次通行、过滤/排序白名单、MySQL 方言与 1142、OCR 桥接、增量巡检状态与调度器集成、真机闭环与 CLI | 假 pipeline + 假 `PooledDB` + 合成图 + 真机模型（可选跳过） |
+| `test_plate_pairs.py` | 交替/显式方向配对、栈匹配、在场/孤立出场/时间倒挂/非法时间、旧库自动补列、MySQL 方言、CLI 与真机出入场闭环 | 假 pipeline + 旧版 SQLite 表 + 假 `PooledDB` + 真机模型（可选跳过） |
 | `test_bookctl_api.py` | 6 个 GET 路由、参数白名单/400、404/405、token 校验与幂等 `POST /crawl` | 临时端口 `127.0.0.1:0` + `urllib` |
 | `test_bookctl_scheduler.py` | cron 字段/OR 语义/不可能日期、间隔与不补拍、锁防重叠、异常隔离、CLI 端到端 | 注入假时钟 + `tmp_path` + 子进程 |
 | `test_day16_blog.py` | Django check、5 个页面、登录保护、3 组修复验证脚本 | 子进程（隔离 `DJANGO_SETTINGS_MODULE`） |

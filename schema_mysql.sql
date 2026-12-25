@@ -23,7 +23,11 @@ CREATE TABLE IF NOT EXISTS plate_passages (
     image_path    VARCHAR(500) NOT NULL DEFAULT '',
     passed_at     VARCHAR(32) NOT NULL,
     source        VARCHAR(32) NOT NULL DEFAULT 'ocr',
+    direction     VARCHAR(8) NOT NULL DEFAULT '',
     UNIQUE KEY uk_passage (plate_no, camera, image_path),
     KEY idx_passages_plate (plate_no),
     KEY idx_passages_time (passed_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 若数据库里已有旧版 plate_passages 表（无 direction 列），手工补列：
+-- ALTER TABLE plate_passages ADD COLUMN direction VARCHAR(8) NOT NULL DEFAULT '';

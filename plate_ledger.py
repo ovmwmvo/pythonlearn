@@ -48,7 +48,7 @@ def iter_images(inputs):
 
 
 def capture_paths(inputs, camera="", min_text_score=0.3, pipeline=None,
-                  now=None, source="ocr"):
+                  now=None, source="ocr", direction=""):
     """识别一批图片，返回 PlatePassage 列表（不写库，方便单独测试）。"""
     paths = iter_images(inputs)
     if not paths:
@@ -76,6 +76,7 @@ def capture_paths(inputs, camera="", min_text_score=0.3, pipeline=None,
                 image_path=str(path),
                 passed_at=stamp,
                 source=source,
+                direction=direction,
             ))
             LOGGER.info("识别 %s -> %s (rec=%.3f det=%.3f)",
                         path.name, plate_no, r.text_score, r.det_score)
@@ -83,11 +84,11 @@ def capture_paths(inputs, camera="", min_text_score=0.3, pipeline=None,
 
 
 def record_paths(inputs, store, camera="", min_text_score=0.3,
-                 pipeline=None, now=None):
+                 pipeline=None, now=None, direction=""):
     """识别并写入台账，返回实际入库/更新的记录列表。"""
     passages = capture_paths(inputs, camera=camera,
                              min_text_score=min_text_score,
-                             pipeline=pipeline, now=now)
+                             pipeline=pipeline, now=now, direction=direction)
     if passages:
         store.upsert_many(passages)
     return passages
@@ -102,9 +103,11 @@ class PlateWatcher:
     进程重启后若状态丢失，台账的 (plate_no, camera, image_path) 幂等键仍保证不重复记账。
     """
 
-    def __init__(self, camera="", min_text_score=0.3, pipeline=None, state_path=None):
+    def __init__(self, camera="", min_text_score=0.3, pipeline=None,
+                 state_path=None, direction=""):
         self.camera = camera
         self.min_text_score = min_text_score
+        self.direction = direction
         self._pipeline = pipeline
         self.state_path = Path(state_path) if state_path else None
         self.seen = self._load_state()
@@ -150,7 +153,7 @@ class PlateWatcher:
             self._pipeline = plate_ocr_pipeline.PlateOcrPipeline()
         passages = capture_paths(todo, camera=self.camera,
                                  min_text_score=self.min_text_score,
-                                 pipeline=self._pipeline)
+                                 pipeline=self._pipeline, direction=self.direction)
         if passages:
             store.upsert_many(passages)
         for path in todo:

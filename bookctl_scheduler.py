@@ -375,7 +375,7 @@ def make_crawl_job(backend=None, db=None, offline=False, pages=2, limit=20,
 
 def make_plate_watch_job(scan_dir, camera="", min_text_score=0.3,
                          backend=None, db=None, store=None, watcher=None,
-                         state_path=None):
+                         state_path=None, direction=""):
     """创建「增量巡检卡口截图 → OCR 识别新图 → 写入通行台账」任务。
 
     返回本轮入库条数，与 make_crawl_job 一样符合 Scheduler 的 `int` 返回值约定。
@@ -385,7 +385,8 @@ def make_plate_watch_job(scan_dir, camera="", min_text_score=0.3,
     import plate_ledger
     shared_store = store
     shared_watcher = watcher or plate_ledger.PlateWatcher(
-        camera=camera, min_text_score=min_text_score, state_path=state_path)
+        camera=camera, min_text_score=min_text_score,
+        state_path=state_path, direction=direction)
 
     def run_once():
         target_store = shared_store or bookctl.open_passage_store(backend, db)
@@ -424,6 +425,8 @@ def build_parser():
     # 第 12 周：卡口截图定时巡检模式（指定 --watch-dir 后替代书籍抓取任务）
     parser.add_argument("--watch-dir", default=None, help="卡口截图目录，启用定时巡检入库")
     parser.add_argument("--camera", default="", help="卡口/位置名称（巡检模式）")
+    parser.add_argument("--direction", default="", choices=["in", "out"],
+                        help="入场/出场方向（巡检模式；不填则由配对统计自动推断）")
     parser.add_argument("--min-text-score", type=float, default=0.3,
                         help="车牌识别最低置信度（巡检模式，默认 0.3）")
     parser.add_argument("--watch-state", default=None,
@@ -444,7 +447,7 @@ def main(argv=None):
             job = make_plate_watch_job(
                 scan_dir=args.watch_dir, camera=args.camera,
                 min_text_score=args.min_text_score, backend=args.backend,
-                db=args.db, state_path=args.watch_state,
+                db=args.db, state_path=args.watch_state, direction=args.direction,
             )
             job_name = "plate-watch"
         else:
