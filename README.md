@@ -29,7 +29,7 @@
 | `ppocr_ocr.py` | 第 11 周 PaddleOCR 现代版 | PP-OCRv4 DBNet 文本检测 + CTC 识别（`cv2.dnn` 推理，含 6625 类字符表对齐） |
 | `plate_ocr_pipeline.py` | 第 11 周检测+识别闭环 | LPD-YuNet 车牌四角点 → 透视拉正 → PP-OCRv4 识别，附 `--mode both` 通用 OCR 对照 |
 | `plate_ledger.py` | 第 12 周工程收口 | OCR → 通行台账桥接层：规范化车牌、批量目录识别、低分过滤、延迟导入 cv2 |
-| `tests/` | 全部练习 | pytest 测试套件，163 个用例 |
+| `tests/` | 全部练习 | pytest 测试套件，171 个用例 |
 
 ## 环境
 
@@ -352,6 +352,32 @@ MALL_DB_PASSWORD='<密码>' .venv/Scripts/python.exe practice/bookctl.py --backe
 真机验证：`Day21/car/img/0.jpg` 复制成入场/出场两张，OCR 均识别「苏C·LL866 (0.933)」，
 `plate-pairs` 输出 1 对完整通行与停留时长；`--format json` 给出 `pairs` / `unmatched` / `summary` 三段结构。
 
+### 第 14 周：多卡口轨迹追踪
+
+`plate-trace` 把同一车牌的记录按时间串成完整轨迹，保留全部节点（含中间卡口与落单记录），
+与 `plate-pairs` 的「入场→出场消费式配对」互补：
+
+- **轨迹级 `--camera` 过滤**：只保留经过该卡口的轨迹，但**不裁剪轨迹里的其他节点**，
+  否则查「西门」会把「东门 → 西门 → 北门」截成孤立一点；
+- `--min-cameras N` 限定至少经过 N 个不同卡口，便于直接筛跨卡口轨迹；
+- 逐节点输出距上一卡口的耗时 `gap_sec`、方向，并汇总路线、跨度、跨卡口数、热点卡口；
+- 时间非法时 `gap_sec` / `span_sec` 记为 `None`，不中断轨迹构建。
+
+```bash
+# 查看所有跨卡口轨迹
+.venv/Scripts/python.exe practice/bookctl.py --db /tmp/ledger.db plate-trace --min-cameras 2
+
+# 只看经过西门的车，但仍显示其完整路线（东门 -> 西门 -> 北门）
+.venv/Scripts/python.exe practice/bookctl.py --db /tmp/ledger.db plate-trace --camera 西门
+
+# JSON 导出 / 按车牌检索
+.venv/Scripts/python.exe practice/bookctl.py --db /tmp/ledger.db plate-trace \
+    --plate "苏C·LL866" --format json --output /tmp/traces.json
+```
+
+真机三卡口验证：`0.jpg` 复制三份分别在东门(in)、西门(out)、北门(in) 入库，
+`plate-trace` 输出「东门 → 西门 → 北门」3 卡口轨迹与逐段间隔。
+
 ## 测试
 
 ```bash
@@ -359,7 +385,7 @@ cd practice
 ../.venv/Scripts/python.exe -m pytest -v
 ```
 
-163 个用例，覆盖全部练习、`bookctl.py` 双后端与通行台账/出入场配对、HTTP API 与定时调度/巡检、
+171 个用例，覆盖全部练习、`bookctl.py` 双后端与通行台账/出入场配对/多卡口轨迹、HTTP API 与定时调度/巡检、
 Redis 代理池、OpenCV/ONNX 与 PaddleOCR 检测+识别闭环、博客适配版，**不依赖网络、MySQL/Redis 服务、
 GUI、摄像头、仓库外教学素材或外部凭据**（真机集成测试仅在本地有 ONNX 与样本图片时运行，CI 自动跳过）：
 
@@ -378,6 +404,7 @@ GUI、摄像头、仓库外教学素材或外部凭据**（真机集成测试仅
 | `test_ppocr_ocr.py` | 6625 字符表对齐、CTC greedy、四点排序与透视、蓝牌/黑牌闭环识别、CLI `--json`+`--output` | 合成张量 + 真机模型（可选跳过） |
 | `test_plate_ledger.py` | 车牌规范化、台账幂等与多次通行、过滤/排序白名单、MySQL 方言与 1142、OCR 桥接、增量巡检状态与调度器集成、真机闭环与 CLI | 假 pipeline + 假 `PooledDB` + 合成图 + 真机模型（可选跳过） |
 | `test_plate_pairs.py` | 交替/显式方向配对、栈匹配、在场/孤立出场/时间倒挂/非法时间、旧库自动补列、MySQL 方言、CLI 与真机出入场闭环 | 假 pipeline + 旧版 SQLite 表 + 假 `PooledDB` + 真机模型（可选跳过） |
+| `test_plate_traces.py` | 按时间串联、路线去重、轨迹级卡口过滤不截断、`--min-cameras`、汇总统计、非法时间、双后端与 CLI、真机三卡口轨迹 | 合成记录 + 假 `PooledDB` + 真机模型（可选跳过） |
 | `test_bookctl_api.py` | 6 个 GET 路由、参数白名单/400、404/405、token 校验与幂等 `POST /crawl` | 临时端口 `127.0.0.1:0` + `urllib` |
 | `test_bookctl_scheduler.py` | cron 字段/OR 语义/不可能日期、间隔与不补拍、锁防重叠、异常隔离、CLI 端到端 | 注入假时钟 + `tmp_path` + 子进程 |
 | `test_day16_blog.py` | Django check、5 个页面、登录保护、3 组修复验证脚本 | 子进程（隔离 `DJANGO_SETTINGS_MODULE`） |

@@ -15,6 +15,7 @@
 | Redis ZSET 代理池 + 失败摘除回写 | 第 6 周：`redis_proxy_pool.RedisProxyPool` |
 | dataclass、if __name__ 保护 | 第 5/6/8 课 |
 | 车牌检测+识别闭环 → 通行台账 | 第 11/12 周：`plate_ocr_pipeline` + `ppocr_ocr` |
+| 出入场配对与多卡口轨迹 | 第 13/14 周：`pair_passages` / `build_traces` |
 
 用法示例：
     python bookctl.py crawl --pages 2 --limit 10
@@ -26,6 +27,8 @@
     python bookctl.py plate-capture --image Day21/car/img/0.jpg --camera 东门
     python bookctl.py plate-list --plate 苏C --order newest
     python bookctl.py plate-stats
+    python bookctl.py plate-pairs
+    python bookctl.py plate-trace --min-cameras 2
     python bookctl.py plate-export --format csv --output passages.csv
 """
 import argparse
@@ -515,6 +518,10 @@ class PassageStore:
                                   order="oldest", limit=500)
         return build_pair_stats(rows)
 
+    def trace_report(self, plate=None, camera=None, min_cameras=1):
+        rows = self.list_passages(plate=plate, order="oldest", limit=500)
+        return build_trace_report(rows, camera=camera, min_cameras=min_cameras)
+
     def clear(self):
         with self.connect() as conn:
             conn.execute("DELETE FROM plate_passages")
@@ -635,6 +642,10 @@ class MysqlPassageStore:
         rows = self.list_passages(plate=plate, camera=camera, direction=direction,
                                   order="oldest", limit=500)
         return build_pair_stats(rows)
+
+    def trace_report(self, plate=None, camera=None, min_cameras=1):
+        rows = self.list_passages(plate=plate, order="oldest", limit=500)
+        return build_trace_report(rows, camera=camera, min_cameras=min_cameras)
 
     def clear(self):
         self._execute("DELETE FROM plate_passages")
@@ -757,6 +768,111 @@ def build_pair_stats(rows):
             "avg_duration_sec": round(sum(durations) / len(durations), 1) if durations else None,
             "max_duration_sec": max(durations) if durations else None,
             "by_plate": by_plate,
+        },
+    }
+
+
+# ---- 多卡口轨迹追踪（第 14 周：纯函数，SQLite / MySQL 共用） ----
+
+@dataclass
+class TraceNode:
+    """轨迹上的一个卡口节点。"""
+    id: int
+    camera: str
+    direction: str
+    passed_at: str
+    from_camera: str = ""
+    gap_sec: float = None       # 距上一节点的秒数；首节点或时间非法时为 None
+
+    def to_dict(self):
+        return asdict(self)
+
+
+@dataclass
+class PlateTrace:
+    """同一车牌按时间串联的完整轨迹。"""
+    plate_no: str
+    plate_display: str
+    nodes: list
+    cameras: list               # 去重后的卡口序列（按首次经过顺序）
+    first_at: str
+    last_at: str
+    span_sec: float = None
+    visited_cameras: int = 0
+
+    def to_dict(self):
+        return asdict(self)
+
+
+def build_traces(rows, camera=None, min_cameras=1):
+    """把同一车牌的通行记录按时间串成跨卡口轨迹。
+
+    与 `pair_passages` 的区别：配对只看「入场→出场」并消费节点，轨迹保留**全部节点**
+    （含中间卡口与落单记录），适合多卡口串联。`camera` 是轨迹级过滤：只保留经过该卡口的
+    轨迹，但不过滤轨迹里的其他节点，否则会把路径截断。
+    """
+    groups = {}
+    for row in rows:
+        r = dict(row)
+        groups.setdefault(r.get("plate_no", ""), []).append(r)
+
+    traces = []
+    for plate_no, items in groups.items():
+        items.sort(key=lambda r: (r.get("passed_at") or "", r.get("id") or 0))
+        nodes, prev = [], None
+        for r in items:
+            gap = None
+            if prev is not None:
+                t_prev, t_cur = (_parse_timestamp(prev.get("passed_at")),
+                                 _parse_timestamp(r.get("passed_at")))
+                if t_prev is not None and t_cur is not None:
+                    gap = round((t_cur - t_prev).total_seconds(), 1)
+            nodes.append(TraceNode(
+                id=r.get("id"),
+                camera=r.get("camera") or "",
+                direction=r.get("direction") or "",
+                passed_at=r.get("passed_at") or "",
+                from_camera=(prev.get("camera") or "") if prev else "",
+                gap_sec=gap,
+            ))
+            prev = r
+
+        cams = list(dict.fromkeys(n.camera for n in nodes))
+        if camera and camera.strip() and not any(camera.strip() in c for c in cams):
+            continue
+        if len(cams) < max(1, int(min_cameras)):
+            continue
+        first, last = nodes[0].passed_at, nodes[-1].passed_at
+        t_first, t_last = _parse_timestamp(first), _parse_timestamp(last)
+        span = round((t_last - t_first).total_seconds(), 1) if (t_first and t_last) else None
+        traces.append(PlateTrace(
+            plate_no=plate_no,
+            plate_display=next((r.get("plate_display") for r in reversed(items)
+                                if r.get("plate_display")), plate_no),
+            nodes=nodes, cameras=cams, first_at=first, last_at=last,
+            span_sec=span, visited_cameras=len(cams),
+        ))
+    traces.sort(key=lambda t: (t.last_at, t.plate_no), reverse=True)
+    return traces
+
+
+def build_trace_report(rows, camera=None, min_cameras=1):
+    """输出轨迹列表与汇总统计（跨卡口数、平均经过卡口数、热点卡口）。"""
+    traces = build_traces(rows, camera=camera, min_cameras=min_cameras)
+    by_camera = {}
+    for t in traces:
+        for cam in t.cameras:
+            label = cam or "(未标注)"
+            by_camera[label] = by_camera.get(label, 0) + 1
+    counts = [t.visited_cameras for t in traces]
+    return {
+        "traces": [t.to_dict() for t in traces],
+        "summary": {
+            "total_traces": len(traces),
+            "cross_camera": sum(1 for c in counts if c >= 2),
+            "avg_cameras": round(sum(counts) / len(counts), 2) if counts else None,
+            "max_cameras": max(counts, default=0),
+            "by_camera": dict(sorted(by_camera.items(), key=lambda kv: (-kv[1], kv[0]))),
         },
     }
 
@@ -1068,6 +1184,35 @@ def cmd_plate_pairs(args):
     return 0
 
 
+def cmd_plate_trace(args):
+    """多卡口轨迹追踪：按时间顺序串起同一车牌经过的全部卡口。"""
+    result = open_passage_store(args.backend, args.db).trace_report(
+        plate=normalize_plate(args.plate) if args.plate else None,
+        camera=args.camera, min_cameras=args.min_cameras,
+    )
+    json_text = json.dumps(result, ensure_ascii=False, indent=2)
+    if args.format == "json":
+        print(json_text)
+    else:
+        for t in result["traces"]:
+            print(f"{t['plate_display']:<10} 经过 {t['visited_cameras']} 个卡口  "
+                  f"{t['first_at']} ~ {t['last_at']}  跨度 {t['span_sec']}s")
+            print("  路线: " + " -> ".join(c or "(未标注)" for c in t["cameras"]))
+            for i, n in enumerate(t["nodes"], 1):
+                gap = f"+{n['gap_sec']:.0f}s" if n["gap_sec"] is not None else "-"
+                print(f"  {i}. {n['passed_at']}  {n['camera'] or '-':<10} "
+                      f"{n['direction'] or 'auto':<4} {gap}")
+        s = result["summary"]
+        print(f"轨迹总数: {s['total_traces']}  跨卡口(≥2): {s['cross_camera']}  "
+              f"平均卡口数: {s['avg_cameras']}  最多: {s['max_cameras']}")
+        if s["by_camera"]:
+            print("卡口出现次数: " + ", ".join(f"{k} {v}" for k, v in s["by_camera"].items()))
+    if args.output:
+        Path(args.output).write_text(json_text, encoding="utf-8")
+        print(f"已保存 JSON -> {args.output}")
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="bookctl", description="书籍采集与检索命令行工具")
     parser.add_argument("--db", default=str(DEFAULT_DB), help="SQLite 数据库路径")
@@ -1136,6 +1281,16 @@ def build_parser():
     p_pairs.add_argument("--format", default="table", choices=["table", "json"])
     p_pairs.add_argument("--output", default=None, help="将 JSON 结果保存到文件")
     p_pairs.set_defaults(func=cmd_plate_pairs)
+
+    p_trace = sub.add_parser("plate-trace", help="多卡口轨迹追踪（按车牌跨卡口串联）")
+    p_trace.add_argument("--plate", default=None, help="按车牌号模糊检索（忽略分隔符）")
+    p_trace.add_argument("--camera", default=None,
+                         help="只保留经过该卡口的轨迹，不截断其其他节点")
+    p_trace.add_argument("--min-cameras", type=int, default=1,
+                         help="至少经过几个不同卡口才输出（默认 1）")
+    p_trace.add_argument("--format", default="table", choices=["table", "json"])
+    p_trace.add_argument("--output", default=None, help="将 JSON 结果保存到文件")
+    p_trace.set_defaults(func=cmd_plate_trace)
 
     p_pexport = sub.add_parser("plate-export", help="导出通行台账 JSON / CSV")
     p_pexport.add_argument("--format", default="json", choices=["json", "csv"])
