@@ -31,7 +31,8 @@
 | `plate_ledger.py` | 第 12 周工程收口 | OCR → 通行台账桥接层：规范化车牌、批量目录识别、低分过滤、延迟导入 cv2 |
 | `camera_distances.json` | 第 15 周轨迹校验 | 教学示例卡口距离/经纬度配置（虚构数据，实际部署需替换） |
 | `alert_notify.py` | 第 16 周告警通知 | 纯标准库 `Notifier` 接口：日志 / Webhook / SMTP 邮件三通道与凭据环境变量化 |
-| `tests/` | 全部练习 | pytest 测试套件，190 个用例 |
+| `plate_health.py` | 第 17 周设备健康监控 | 按卡口统计抓拍活跃度、静默时长、识别低分率并生成分级告警 |
+| `tests/` | 全部练习 | pytest 测试套件，196 个用例 |
 
 ## 环境
 
@@ -441,6 +442,30 @@ ALERT_SMTP_HOST=smtp.example.com ALERT_SMTP_USER=bot ALERT_SMTP_PASSWORD='<密�
 按 `(车牌, 原因, 起止卡口, 间隔, 速度)` 指纹去重，同一异常只推送一次。
 真机验证：东门 seed 记录 + 西门新截图触发 12600 km/h 瞬移，2 轮巡检共收到 1 次 Webhook 推送。
 
+### 第 17 周：卡口设备健康监控
+
+`plate_health.py` 按卡口聚合台账，识别设备故障与识别质量退化，复用 `alert_notify` 分发：
+
+| 判定 | 级别 | 默认阈值 |
+|---|---|---|
+| `camera_silence` 长时间无抓拍 | critical | 静默 > 24h |
+| `low_recognition_quality` 低分率过高 | warning | 样本 ≥ 3 且 `rec_score < 0.7` 占比 ≥ 50% |
+| `unlabeled_camera` 卡口未标注 | warning | `camera` 为空 |
+
+```bash
+# 查看各卡口健康状态（离线复现历史时间点用 --now）
+.venv/Scripts/python.exe practice/bookctl.py --db /tmp/ledger.db plate-health --dry-run
+.venv/Scripts/python.exe practice/bookctl.py --db /tmp/ledger.db plate-health \
+    --now 2026-12-29T19:00:00 --silence-hours 12 --low-score 0.8 --min-passages 5
+
+# 只把 critical 告警推到 Webhook
+ALERT_WEBHOOK_URL='https://...' .venv/Scripts/python.exe practice/bookctl.py \
+    --db /tmp/ledger.db plate-health --min-severity critical --format json --output /tmp/health.json
+```
+
+真机演示：东门 3 条 2 天前的低分抓拍（均分 0.450、低分率 100%、静默 48h）判为
+`critical + warning`，西门正常判为 `ok`。
+
 ## 测试
 
 ```bash
@@ -448,7 +473,7 @@ cd practice
 ../.venv/Scripts/python.exe -m pytest -v
 ```
 
-190 个用例，覆盖全部练习、`bookctl.py` 双后端与通行台账/出入场配对/多卡口轨迹/时空校验/告警通知、HTTP API 与定时调度/巡检、
+196 个用例，覆盖全部练习、`bookctl.py` 双后端与通行台账/出入场配对/多卡口轨迹/时空校验/告警通知/设备健康、HTTP API 与定时调度/巡检、
 Redis 代理池、OpenCV/ONNX 与 PaddleOCR 检测+识别闭环、博客适配版，**不依赖网络、MySQL/Redis 服务、
 GUI、摄像头、仓库外教学素材或外部凭据**（真机集成测试仅在本地有 ONNX 与样本图片时运行，CI 自动跳过）：
 
@@ -470,6 +495,7 @@ GUI、摄像头、仓库外教学素材或外部凭据**（真机集成测试仅
 | `test_plate_traces.py` | 按时间串联、路线去重、轨迹级卡口过滤不截断、`--min-cameras`、汇总统计、非法时间、双后端与 CLI、真机三卡口轨迹 | 合成记录 + 假 `PooledDB` + 真机模型（可选跳过） |
 | `test_plate_speed_check.py` | Haversine 距离、精确距离优先与反向查询、瞬移/过慢/坏时间/未知路段、阈值覆盖、CLI 与真机瞬移检出 | 合成记录 + 示例配置 + 真机模型（可选跳过） |
 | `test_alert_notify.py` | 告警分级与文案、Log/DryRun、真实回环 Webhook 与 HTTP 500、假 SMTP、环境变量通道选择、CLI 与巡检去重推送 | 临时 HTTP server + 假 `smtplib` + 假 pipeline + 真机模型（可选跳过） |
+| `test_plate_health.py` | 正常/静默超时/低分率/样本不足/未标注卡口、告警转换、CLI `--now`/`--min-severity`/Webhook、真机健康报告 | 合成记录 + 临时 HTTP server + 真机模型（可选跳过） |
 | `test_bookctl_api.py` | 6 个 GET 路由、参数白名单/400、404/405、token 校验与幂等 `POST /crawl` | 临时端口 `127.0.0.1:0` + `urllib` |
 | `test_bookctl_scheduler.py` | cron 字段/OR 语义/不可能日期、间隔与不补拍、锁防重叠、异常隔离、CLI 端到端 | 注入假时钟 + `tmp_path` + 子进程 |
 | `test_day16_blog.py` | Django check、5 个页面、登录保护、3 组修复验证脚本 | 子进程（隔离 `DJANGO_SETTINGS_MODULE`） |

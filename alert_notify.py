@@ -26,8 +26,11 @@ LOGGER = logging.getLogger("alert_notify")
 SEVERITY = {
     "teleport": "critical",
     "bad_interval": "critical",
+    "camera_silence": "critical",
     "too_slow": "warning",
     "unknown_segment": "warning",
+    "low_recognition_quality": "warning",
+    "unlabeled_camera": "warning",
 }
 
 _REASON_TEXT = {
@@ -35,6 +38,9 @@ _REASON_TEXT = {
     "too_slow": "移动过慢",
     "bad_interval": "时间间隔异常",
     "unknown_segment": "未配置卡口距离",
+    "camera_silence": "卡口长时间无抓拍",
+    "low_recognition_quality": "识别质量下降",
+    "unlabeled_camera": "卡口名称缺失",
 }
 
 
@@ -54,6 +60,10 @@ class Alert:
 
     def to_dict(self):
         return asdict(self)
+
+
+def reason_text(reason):
+    return _REASON_TEXT.get(reason, reason)
 
 
 def build_alerts(checks, detected_at="", plate_display=None):

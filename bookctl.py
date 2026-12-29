@@ -30,6 +30,7 @@
     python bookctl.py plate-pairs
     python bookctl.py plate-trace --min-cameras 2
     python bookctl.py plate-alert --dry-run
+    python bookctl.py plate-health --silence-hours 24
     python bookctl.py plate-export --format csv --output passages.csv
 """
 import argparse
@@ -1388,6 +1389,57 @@ def cmd_plate_alert(args):
     return 0
 
 
+def cmd_plate_health(args):
+    """卡口设备健康监控：统计活跃度与识别质量，并按配置分发告警。"""
+    import alert_notify as an
+    import plate_health as ph
+    rows = open_passage_store(args.backend, args.db).list_passages(order="oldest", limit=500)
+    report = ph.build_health_report(
+        rows, now=args.now, silence_threshold_hours=args.silence_hours,
+        low_score=args.low_score, low_score_rate=args.low_score_rate,
+        min_passages=args.min_passages,
+    )
+    alerts = ph.health_to_alerts(report, detected_at=datetime.now().isoformat(timespec="seconds"))
+    if args.min_severity == "critical":
+        alerts = [a for a in alerts if a.severity == "critical"]
+    notifiers = an.build_notifiers(args, dry_run=args.dry_run)
+    dispatch = an.dispatch_alerts(alerts, notifiers, subject="卡口设备健康告警")
+    if args.format == "json":
+        print(json.dumps({"health": report, "alerts": [a.to_dict() for a in alerts],
+                          "dispatch": dispatch}, ensure_ascii=False, indent=2))
+    else:
+        for c in report["cameras"]:
+            print(f"{c['camera']:<10} status={c['status']:<8} 抓拍={c['total']:>3}  "
+                  f"均分={c['avg_rec_score']:.3f} 低分率={c['low_score_rate']:.0%}  "
+                  f"最近={c['last_seen'] or '-'} 静默={c['silence_hours']}h")
+        s = report["summary"]
+        print(f"卡口总数: {s['total_cameras']}  正常: {s['healthy']}  "
+              f"警告: {s['warning']}  异常: {s['critical']}")
+        for a in alerts:
+            print(f"  [{a.severity}] {a.message}")
+        ch = ", ".join(f"{c['name']}={c['sent']}" for c in dispatch["channels"])
+        print(f"通道: {ch or '(预演未发送)'}")
+    return 0
+
+
+def add_alert_arguments(parser):
+    """给告警类子命令挂载通用分发参数（日志 / Webhook / 邮件）。"""
+    parser.add_argument("--format", default="table", choices=["table", "json"])
+    parser.add_argument("--dry-run", action="store_true", help="只构造告警与载荷，不实际发送")
+    parser.add_argument("--webhook", default=None, help="Webhook URL（或 ALERT_WEBHOOK_URL）")
+    parser.add_argument("--webhook-token", default=None,
+                         help="Bearer token（或 ALERT_WEBHOOK_TOKEN）")
+    parser.add_argument("--email", default=None,
+                         help="收件人，逗号分隔（或 ALERT_EMAIL_TO）")
+    parser.add_argument("--smtp-host", default=None, help="SMTP 主机（或 ALERT_SMTP_HOST）")
+    parser.add_argument("--smtp-port", type=int, default=587)
+    parser.add_argument("--smtp-user", default=None, help="SMTP 用户（或 ALERT_SMTP_USER）")
+    parser.add_argument("--smtp-password", default=None,
+                         help="SMTP 密码（或 ALERT_SMTP_PASSWORD）")
+    parser.add_argument("--email-from", default=None, help="发件人（或 ALERT_EMAIL_FROM）")
+    parser.add_argument("--smtp-no-tls", action="store_true", help="禁用 STARTTLS（仅本地测试）")
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="bookctl", description="书籍采集与检索命令行工具")
     parser.add_argument("--db", default=str(DEFAULT_DB), help="SQLite 数据库路径")
@@ -1485,21 +1537,24 @@ def build_parser():
     p_alert.add_argument("--road-factor", type=float, default=1.3)
     p_alert.add_argument("--min-severity", default="warning",
                          choices=["warning", "critical"])
-    p_alert.add_argument("--format", default="table", choices=["table", "json"])
-    p_alert.add_argument("--dry-run", action="store_true", help="只构造告警与载荷，不实际发送")
-    p_alert.add_argument("--webhook", default=None, help="Webhook URL（或 ALERT_WEBHOOK_URL）")
-    p_alert.add_argument("--webhook-token", default=None,
-                         help="Bearer token（或 ALERT_WEBHOOK_TOKEN）")
-    p_alert.add_argument("--email", default=None,
-                         help="收件人，逗号分隔（或 ALERT_EMAIL_TO）")
-    p_alert.add_argument("--smtp-host", default=None, help="SMTP 主机（或 ALERT_SMTP_HOST）")
-    p_alert.add_argument("--smtp-port", type=int, default=587)
-    p_alert.add_argument("--smtp-user", default=None, help="SMTP 用户（或 ALERT_SMTP_USER）")
-    p_alert.add_argument("--smtp-password", default=None,
-                         help="SMTP 密码（或 ALERT_SMTP_PASSWORD）")
-    p_alert.add_argument("--email-from", default=None, help="发件人（或 ALERT_EMAIL_FROM）")
-    p_alert.add_argument("--smtp-no-tls", action="store_true", help="禁用 STARTTLS（仅本地测试）")
+    add_alert_arguments(p_alert)
     p_alert.set_defaults(func=cmd_plate_alert)
+
+    p_health = sub.add_parser("plate-health", help="卡口设备健康监控（活跃度/识别质量告警）")
+    p_health.add_argument("--now", default=None,
+                          help="评估基准时刻 ISO 格式（默认当前时间，便于离线复现静默）")
+    p_health.add_argument("--silence-hours", type=float, default=24.0,
+                          help="静默告警阈值小时（默认 24）")
+    p_health.add_argument("--low-score", type=float, default=0.7,
+                          help="低分识别阈值（默认 0.7）")
+    p_health.add_argument("--low-score-rate", type=float, default=0.5,
+                          help="低分率告警阈值（默认 0.5）")
+    p_health.add_argument("--min-passages", type=int, default=3,
+                          help="低分率告警所需最少样本数（默认 3）")
+    p_health.add_argument("--min-severity", default="warning",
+                          choices=["warning", "critical"])
+    add_alert_arguments(p_health)
+    p_health.set_defaults(func=cmd_plate_health)
 
     p_pexport = sub.add_parser("plate-export", help="导出通行台账 JSON / CSV")
     p_pexport.add_argument("--format", default="json", choices=["json", "csv"])
