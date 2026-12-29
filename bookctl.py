@@ -29,6 +29,7 @@
     python bookctl.py plate-stats
     python bookctl.py plate-pairs
     python bookctl.py plate-trace --min-cameras 2
+    python bookctl.py plate-alert --dry-run
     python bookctl.py plate-export --format csv --output passages.csv
 """
 import argparse
@@ -1349,6 +1350,44 @@ def cmd_plate_trace(args):
     return 0
 
 
+def cmd_plate_alert(args):
+    """轨迹异常告警：校验后分发到日志 / Webhook / 邮件。"""
+    import alert_notify as an
+    path = args.distances
+    if path is None:
+        default = Path(__file__).parent / "camera_distances.json"
+        path = default if default.is_file() else None
+    if path is None:
+        raise ValueError("轨迹校验需提供 --distances <卡口距离 JSON>，"
+                         "或放置默认的 camera_distances.json")
+    cmap = CameraMap(path, road_factor=args.road_factor)
+    rows = open_passage_store(args.backend, args.db).list_passages(order="oldest", limit=500)
+    report = build_trace_report(rows, camera_map=cmap, max_speed_kmh=args.max_speed,
+                                min_speed_kmh=args.min_speed, road_factor=args.road_factor)
+    display = {r["plate_no"]: r["plate_display"] for r in rows}
+    alerts = an.filter_alerts(
+        an.build_alerts(report["checks"],
+                        detected_at=datetime.now().isoformat(timespec="seconds"),
+                        plate_display=display),
+        min_severity=args.min_severity,
+    )
+    notifiers = an.build_notifiers(args, dry_run=args.dry_run)
+    dispatch = an.dispatch_alerts(alerts, notifiers, dry_run=args.dry_run)
+    if args.format == "json":
+        print(json.dumps({"alerts": [a.to_dict() for a in alerts],
+                          "dispatch": dispatch}, ensure_ascii=False, indent=2))
+    else:
+        counts = {}
+        for a in alerts:
+            counts[a.severity] = counts.get(a.severity, 0) + 1
+        print(f"告警 {len(alerts)} 条 " + " ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+        for a in alerts:
+            print(f"  [{a.severity}] {a.message}")
+        ch = ", ".join(f"{c['name']}={c['sent']}" for c in dispatch["channels"])
+        print(f"通道: {ch or '(预演未发送)'}")
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="bookctl", description="书籍采集与检索命令行工具")
     parser.add_argument("--db", default=str(DEFAULT_DB), help="SQLite 数据库路径")
@@ -1437,6 +1476,30 @@ def build_parser():
     p_trace.add_argument("--road-factor", type=float, default=1.3,
                          help="经纬度直线距离绕行系数（默认 1.3）")
     p_trace.set_defaults(func=cmd_plate_trace)
+
+    p_alert = sub.add_parser("plate-alert", help="轨迹异常告警与通知（日志/Webhook/邮件）")
+    p_alert.add_argument("--distances", default=None,
+                         help="卡口距离 JSON；省略时默认加载 camera_distances.json")
+    p_alert.add_argument("--max-speed", type=float, default=180.0)
+    p_alert.add_argument("--min-speed", type=float, default=1.0)
+    p_alert.add_argument("--road-factor", type=float, default=1.3)
+    p_alert.add_argument("--min-severity", default="warning",
+                         choices=["warning", "critical"])
+    p_alert.add_argument("--format", default="table", choices=["table", "json"])
+    p_alert.add_argument("--dry-run", action="store_true", help="只构造告警与载荷，不实际发送")
+    p_alert.add_argument("--webhook", default=None, help="Webhook URL（或 ALERT_WEBHOOK_URL）")
+    p_alert.add_argument("--webhook-token", default=None,
+                         help="Bearer token（或 ALERT_WEBHOOK_TOKEN）")
+    p_alert.add_argument("--email", default=None,
+                         help="收件人，逗号分隔（或 ALERT_EMAIL_TO）")
+    p_alert.add_argument("--smtp-host", default=None, help="SMTP 主机（或 ALERT_SMTP_HOST）")
+    p_alert.add_argument("--smtp-port", type=int, default=587)
+    p_alert.add_argument("--smtp-user", default=None, help="SMTP 用户（或 ALERT_SMTP_USER）")
+    p_alert.add_argument("--smtp-password", default=None,
+                         help="SMTP 密码（或 ALERT_SMTP_PASSWORD）")
+    p_alert.add_argument("--email-from", default=None, help="发件人（或 ALERT_EMAIL_FROM）")
+    p_alert.add_argument("--smtp-no-tls", action="store_true", help="禁用 STARTTLS（仅本地测试）")
+    p_alert.set_defaults(func=cmd_plate_alert)
 
     p_pexport = sub.add_parser("plate-export", help="导出通行台账 JSON / CSV")
     p_pexport.add_argument("--format", default="json", choices=["json", "csv"])

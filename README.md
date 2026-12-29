@@ -30,7 +30,8 @@
 | `plate_ocr_pipeline.py` | 第 11 周检测+识别闭环 | LPD-YuNet 车牌四角点 → 透视拉正 → PP-OCRv4 识别，附 `--mode both` 通用 OCR 对照 |
 | `plate_ledger.py` | 第 12 周工程收口 | OCR → 通行台账桥接层：规范化车牌、批量目录识别、低分过滤、延迟导入 cv2 |
 | `camera_distances.json` | 第 15 周轨迹校验 | 教学示例卡口距离/经纬度配置（虚构数据，实际部署需替换） |
-| `tests/` | 全部练习 | pytest 测试套件，181 个用例 |
+| `alert_notify.py` | 第 16 周告警通知 | 纯标准库 `Notifier` 接口：日志 / Webhook / SMTP 邮件三通道与凭据环境变量化 |
+| `tests/` | 全部练习 | pytest 测试套件，190 个用例 |
 
 ## 环境
 
@@ -309,6 +310,11 @@ MALL_DB_PASSWORD='<密码>' .venv/Scripts/python.exe practice/bookctl.py --backe
     --every 60 --watch-dir ./gate_shots --camera 东门 \
     --db /tmp/ledger.db --watch-state /tmp/watcher.json
 
+# 巡检发现瞬移时自动推送 Webhook（按异常指纹去重，同一异常只报一次）
+.venv/Scripts/python.exe practice/bookctl_scheduler.py \
+    --every 60 --watch-dir ./gate_shots --camera 西门 --direction out \
+    --alert-webhook "$ALERT_WEBHOOK_URL" --alert-token "$ALERT_WEBHOOK_TOKEN"
+
 # 工作日 8:00~18:00 每 5 分钟巡检一次；--dry-run 可先预览触发时刻
 .venv/Scripts/python.exe practice/bookctl_scheduler.py \
     --cron "*/5 8-18 * * MON-FRI" --watch-dir ./gate_shots --camera 东门 \
@@ -403,6 +409,38 @@ MALL_DB_PASSWORD='<密码>' .venv/Scripts/python.exe practice/bookctl.py --backe
 真机演示（三卡口 3 秒内连拍）：检出 `[teleport] 东门 -> 西门 3.5km / 1s = 12600km/h`
 与 `[teleport] 西门 -> 北门 14.0km / 2s = 25200km/h`，即典型的「同一车牌不可能这么快」告警。
 
+### 第 16 周：告警通知渠道与巡检自动推送
+
+`alert_notify.py` 用统一 `Notifier` 接口（对照 Java `NotificationService`）分发 `Alert`：
+
+| 通道 | 触发方式 | 说明 |
+|---|---|---|
+| `LogNotifier` | 默认 | 写日志，零外部依赖 |
+| `WebhookNotifier` | `--webhook` / `ALERT_WEBHOOK_URL` | POST JSON，可带 `Authorization: Bearer <token>` |
+| `EmailNotifier` | `--email` + `--smtp-host` | SMTP/STARTTLS，凭据只走 `ALERT_SMTP_*` 环境变量 |
+| `DryRunNotifier` | `--dry-run` | 只构造告警与载荷，不发送 |
+
+`bookctl.py plate-alert` 把轨迹校验结果转成按严重级别（`critical` / `warning`）分类的告警：
+`teleport`、`bad_interval` 为 critical，`too_slow`、`unknown_segment` 为 warning。
+
+```bash
+# 预览告警载荷（不发送）
+.venv/Scripts/python.exe practice/bookctl.py --db /tmp/ledger.db plate-alert --dry-run
+
+# 只把 critical 告警推到 Webhook
+ALERT_WEBHOOK_URL='https://...' ALERT_WEBHOOK_TOKEN='xxx' \
+    .venv/Scripts/python.exe practice/bookctl.py --db /tmp/ledger.db plate-alert --min-severity critical
+
+# 邮件通知
+ALERT_SMTP_HOST=smtp.example.com ALERT_SMTP_USER=bot ALERT_SMTP_PASSWORD='<密码>' \
+    .venv/Scripts/python.exe practice/bookctl.py --db /tmp/ledger.db plate-alert \
+    --email ops@example.com --email-from bot@example.com
+```
+
+定时巡检加 `--alert-webhook` 后形成「巡检 → OCR → 入库 → 轨迹校验 → 告警」闭环，
+按 `(车牌, 原因, 起止卡口, 间隔, 速度)` 指纹去重，同一异常只推送一次。
+真机验证：东门 seed 记录 + 西门新截图触发 12600 km/h 瞬移，2 轮巡检共收到 1 次 Webhook 推送。
+
 ## 测试
 
 ```bash
@@ -410,7 +448,7 @@ cd practice
 ../.venv/Scripts/python.exe -m pytest -v
 ```
 
-181 个用例，覆盖全部练习、`bookctl.py` 双后端与通行台账/出入场配对/多卡口轨迹/时空校验、HTTP API 与定时调度/巡检、
+190 个用例，覆盖全部练习、`bookctl.py` 双后端与通行台账/出入场配对/多卡口轨迹/时空校验/告警通知、HTTP API 与定时调度/巡检、
 Redis 代理池、OpenCV/ONNX 与 PaddleOCR 检测+识别闭环、博客适配版，**不依赖网络、MySQL/Redis 服务、
 GUI、摄像头、仓库外教学素材或外部凭据**（真机集成测试仅在本地有 ONNX 与样本图片时运行，CI 自动跳过）：
 
@@ -431,6 +469,7 @@ GUI、摄像头、仓库外教学素材或外部凭据**（真机集成测试仅
 | `test_plate_pairs.py` | 交替/显式方向配对、栈匹配、在场/孤立出场/时间倒挂/非法时间、旧库自动补列、MySQL 方言、CLI 与真机出入场闭环 | 假 pipeline + 旧版 SQLite 表 + 假 `PooledDB` + 真机模型（可选跳过） |
 | `test_plate_traces.py` | 按时间串联、路线去重、轨迹级卡口过滤不截断、`--min-cameras`、汇总统计、非法时间、双后端与 CLI、真机三卡口轨迹 | 合成记录 + 假 `PooledDB` + 真机模型（可选跳过） |
 | `test_plate_speed_check.py` | Haversine 距离、精确距离优先与反向查询、瞬移/过慢/坏时间/未知路段、阈值覆盖、CLI 与真机瞬移检出 | 合成记录 + 示例配置 + 真机模型（可选跳过） |
+| `test_alert_notify.py` | 告警分级与文案、Log/DryRun、真实回环 Webhook 与 HTTP 500、假 SMTP、环境变量通道选择、CLI 与巡检去重推送 | 临时 HTTP server + 假 `smtplib` + 假 pipeline + 真机模型（可选跳过） |
 | `test_bookctl_api.py` | 6 个 GET 路由、参数白名单/400、404/405、token 校验与幂等 `POST /crawl` | 临时端口 `127.0.0.1:0` + `urllib` |
 | `test_bookctl_scheduler.py` | cron 字段/OR 语义/不可能日期、间隔与不补拍、锁防重叠、异常隔离、CLI 端到端 | 注入假时钟 + `tmp_path` + 子进程 |
 | `test_day16_blog.py` | Django check、5 个页面、登录保护、3 组修复验证脚本 | 子进程（隔离 `DJANGO_SETTINGS_MODULE`） |

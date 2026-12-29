@@ -31,6 +31,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import bookctl
 
@@ -375,18 +376,34 @@ def make_crawl_job(backend=None, db=None, offline=False, pages=2, limit=20,
 
 def make_plate_watch_job(scan_dir, camera="", min_text_score=0.3,
                          backend=None, db=None, store=None, watcher=None,
-                         state_path=None, direction=""):
+                         state_path=None, direction="", alert_webhook=None,
+                         alert_token=None, alert_distances=None,
+                         alert_min_severity="critical", alert_notifiers=None):
     """创建「增量巡检卡口截图 → OCR 识别新图 → 写入通行台账」任务。
 
     返回本轮入库条数，与 make_crawl_job 一样符合 Scheduler 的 `int` 返回值约定。
-    依赖注入 store / watcher 便于离线测试；watcher 内部记住已处理文件签名，
-    不会每轮重复对同一批截图跑 ONNX 推理。
+    依赖注入 store / watcher / alert_notifiers 便于离线测试；watcher 记住已处理文件签名，
+    不会每轮重复跑 ONNX；配置告警时对新增车牌做时空校验，并按异常指纹去重，不重复轰炸。
     """
     import plate_ledger
+    import alert_notify as an
     shared_store = store
     shared_watcher = watcher or plate_ledger.PlateWatcher(
         camera=camera, min_text_score=min_text_score,
         state_path=state_path, direction=direction)
+
+    cmap, notifiers, alerted = None, [], set()
+    if alert_webhook or alert_notifiers is not None:
+        path = alert_distances
+        if path is None:
+            default = Path(__file__).parent / "camera_distances.json"
+            path = default if default.is_file() else None
+        if path is None:
+            raise ValueError("巡检告警需提供 --alert-distances 或 camera_distances.json")
+        cmap = bookctl.CameraMap(path)
+        notifiers = (alert_notifiers if alert_notifiers is not None
+                     else an.build_notifiers({"webhook": alert_webhook,
+                                              "webhook_token": alert_token}))
 
     def run_once():
         target_store = shared_store or bookctl.open_passage_store(backend, db)
@@ -394,6 +411,25 @@ def make_plate_watch_job(scan_dir, camera="", min_text_score=0.3,
         LOGGER.info("巡检 %s：本轮处理 %d 张新图，入库 %d 条，累计已见 %d 张",
                     scan_dir, shared_watcher.last_scan["processed"],
                     len(passages), len(shared_watcher.seen))
+        if passages and cmap:
+            plates = {p.plate_no for p in passages}
+            rows = [r for r in target_store.list_passages(order="oldest", limit=500)
+                    if r.get("plate_no") in plates]
+            checks = bookctl.check_trace_plausibility(bookctl.build_traces(rows), cmap)
+            fresh = []
+            for a in an.build_alerts(
+                    checks, detected_at=datetime.now().isoformat(timespec="seconds")):
+                if alert_min_severity == "critical" and a.severity != "critical":
+                    continue
+                key = (a.plate_no, a.reason, a.from_camera, a.to_camera,
+                       a.gap_sec, a.speed_kmh)
+                if key in alerted:
+                    continue
+                alerted.add(key)
+                fresh.append(a)
+            if fresh:
+                an.dispatch_alerts(fresh, notifiers)
+                LOGGER.warning("巡检产生 %d 条新告警并已分发", len(fresh))
         return len(passages)
 
     return run_once
@@ -431,6 +467,13 @@ def build_parser():
                         help="车牌识别最低置信度（巡检模式，默认 0.3）")
     parser.add_argument("--watch-state", default=None,
                         help="巡检状态 JSON 路径，落盘后重启也不重扫历史截图")
+    parser.add_argument("--alert-webhook", default=None,
+                        help="巡检发现瞬移时推送告警的 Webhook（或 ALERT_WEBHOOK_URL）")
+    parser.add_argument("--alert-token", default=None, help="Webhook Bearer token")
+    parser.add_argument("--alert-distances", default=None,
+                        help="巡检告警用卡口距离 JSON（默认 camera_distances.json）")
+    parser.add_argument("--alert-min-severity", default="critical",
+                        choices=["critical", "warning"], help="巡检告警最低级别（默认 critical）")
     parser.add_argument("--log-level", default="INFO",
                         choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     return parser
@@ -448,6 +491,9 @@ def main(argv=None):
                 scan_dir=args.watch_dir, camera=args.camera,
                 min_text_score=args.min_text_score, backend=args.backend,
                 db=args.db, state_path=args.watch_state, direction=args.direction,
+                alert_webhook=args.alert_webhook, alert_token=args.alert_token,
+                alert_distances=args.alert_distances,
+                alert_min_severity=args.alert_min_severity,
             )
             job_name = "plate-watch"
         else:
